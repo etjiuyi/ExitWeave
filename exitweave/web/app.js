@@ -44,15 +44,139 @@ const labels = {
   unknown: '未知',
 };
 const riskLabels = { low: '低风险', medium: '中风险', high: '高风险', unknown: '风险未知' };
-// 节点名称：来源有哪层显示哪层（国家·省/州·市），缺失不编造。
+// 节点名称：来源有哪层显示哪层（国家·省/州·市），缺失不编造；地名统一中文，查不到保留原文。
+const placeZh = {
+  // 日本
+  Tokyo: '东京', Osaka: '大阪', Kyoto: '京都', Nagoya: '名古屋', Yokohama: '横滨',
+  Kobe: '神户', Fukuoka: '福冈', Sapporo: '札幌', Sendai: '仙台', Hiroshima: '广岛',
+  Chiba: '千叶', Saitama: '埼玉', Kanagawa: '神奈川', Aichi: '爱知', Hokkaido: '北海道',
+  Okinawa: '冲绳', Shizuoka: '静冈', Niigata: '新潟', Nagano: '长野', Gifu: '岐阜',
+  Mie: '三重', Shiga: '滋贺', Nara: '奈良', Wakayama: '和歌山', Okayama: '冈山',
+  Kagoshima: '鹿儿岛', Kumamoto: '熊本', Miyazaki: '宫崎', Ehime: '爱媛', Kagawa: '香川',
+  Tokushima: '德岛', Kochi: '高知', Yamaguchi: '山口', Shimane: '岛根', Tottori: '鸟取',
+  Toyama: '富山', Ishikawa: '石川', Fukui: '福井', Yamanashi: '山梨', Gunma: '群马',
+  Tochigi: '栃木', Ibaraki: '茨城', Fukushima: '福岛', Yamagata: '山形', Akita: '秋田',
+  Iwate: '岩手', Aomori: '青森', Saga: '佐贺', Nagasaki: '长崎', Oita: '大分',
+  Kawasaki: '川崎', Kitakyushu: '北九州', Sakai: '堺', Hamamatsu: '滨松',
+  // 韩国
+  Seoul: '首尔', Busan: '釜山', Incheon: '仁川', Daegu: '大邱', Daejeon: '大田',
+  Gwangju: '光州', Ulsan: '蔚山', Sejong: '世宗', Gyeonggi: '京畿', Gangwon: '江原',
+  'North Chungcheong': '忠清北道', 'South Chungcheong': '忠清南道',
+  'North Jeolla': '全罗北道', 'South Jeolla': '全罗南道',
+  'North Gyeongsang': '庆尚北道', 'South Gyeongsang': '庆尚南道', Jeju: '济州',
+  Suwon: '水原', Seongnam: '城南', Goyang: '高阳', Yongin: '龙仁', Bucheon: '富川',
+  Ansan: '安山', Anyang: '安养', Cheongju: '清州', Jeonju: '全州', Cheonan: '天安',
+  // 中国港台
+  Taipei: '台北', 'New Taipei': '新北', Taoyuan: '桃园', Taichung: '台中', Tainan: '台南',
+  Kaohsiung: '高雄', Hsinchu: '新竹', Keelung: '基隆', Chiayi: '嘉义', Changhua: '彰化',
+  'Hong Kong': '香港', Macau: '澳门', Macao: '澳门',
+  Beijing: '北京', Shanghai: '上海', Guangzhou: '广州', Shenzhen: '深圳', Chengdu: '成都',
+  Chongqing: '重庆', Wuhan: '武汉', Xian: '西安', "Xi'an": '西安', Nanjing: '南京',
+  Hangzhou: '杭州', Tianjin: '天津', Suzhou: '苏州', Changsha: '长沙', Zhengzhou: '郑州',
+  Qingdao: '青岛', Dalian: '大连', Xiamen: '厦门', Kunming: '昆明', Harbin: '哈尔滨',
+  // 美国州
+  California: '加利福尼亚', Texas: '得克萨斯', Florida: '佛罗里达', 'New York': '纽约',
+  Washington: '华盛顿', Oregon: '俄勒冈', Nevada: '内华达', Arizona: '亚利桑那',
+  Colorado: '科罗拉多', Illinois: '伊利诺伊', Ohio: '俄亥俄', Georgia: '佐治亚',
+  'North Carolina': '北卡罗来纳', 'South Carolina': '南卡罗来纳', Michigan: '密歇根',
+  Pennsylvania: '宾夕法尼亚', Virginia: '弗吉尼亚', 'West Virginia': '西弗吉尼亚',
+  Massachusetts: '马萨诸塞', 'New Jersey': '新泽西', Maryland: '马里兰',
+  Minnesota: '明尼苏达', Wisconsin: '威斯康星', Missouri: '密苏里', Tennessee: '田纳西',
+  Indiana: '印第安纳', Alabama: '阿拉巴马', Louisiana: '路易斯安那', Kentucky: '肯塔基',
+  Oklahoma: '俄克拉何马', Connecticut: '康涅狄格', Utah: '犹他', Iowa: '艾奥瓦',
+  Arkansas: '阿肯色', Mississippi: '密西西比', Kansas: '堪萨斯', Nebraska: '内布拉斯加',
+  Idaho: '爱达荷', Hawaii: '夏威夷', Maine: '缅因', 'New Hampshire': '新罕布什尔',
+  'Rhode Island': '罗得岛', Montana: '蒙大拿', Delaware: '特拉华', 'South Dakota': '南达科他',
+  'North Dakota': '北达科他', Alaska: '阿拉斯加', Vermont: '佛蒙特', Wyoming: '怀俄明',
+  'New Mexico': '新墨西哥', 'District of Columbia': '哥伦比亚特区',
+  // 美国城市
+  'Los Angeles': '洛杉矶', 'San Francisco': '旧金山', 'San Jose': '圣何塞',
+  'San Diego': '圣迭戈', Seattle: '西雅图', Portland: '波特兰', Phoenix: '菲尼克斯',
+  'Las Vegas': '拉斯维加斯', Denver: '丹佛', Chicago: '芝加哥', Houston: '休斯敦',
+  Dallas: '达拉斯', Austin: '奥斯汀', 'San Antonio': '圣安东尼奥', Miami: '迈阿密',
+  Orlando: '奥兰多', Tampa: '坦帕', Atlanta: '亚特兰大', Boston: '波士顿',
+  Philadelphia: '费城', Pittsburgh: '匹兹堡', Detroit: '底特律', Minneapolis: '明尼阿波利斯',
+  'Kansas City': '堪萨斯城', 'St. Louis': '圣路易斯', 'Saint Louis': '圣路易斯',
+  Nashville: '纳什维尔', Memphis: '孟菲斯', Charlotte: '夏洛特', Raleigh: '罗利',
+  Columbus: '哥伦布', Cleveland: '克利夫兰', Cincinnati: '辛辛那提', Indianapolis: '印第安纳波利斯',
+  Milwaukee: '密尔沃基', 'Salt Lake City': '盐湖城', 'Oklahoma City': '俄克拉何马城',
+  'New Orleans': '新奥尔良', Baltimore: '巴尔的摩', Richmond: '里士满', Buffalo: '布法罗',
+  Rochester: '罗切斯特', Hartford: '哈特福德', 'Virginia Beach': '弗吉尼亚海滩',
+  Sacramento: '萨克拉门托', Fresno: '弗雷斯诺', Oakland: '奥克兰', Riverside: '河滨',
+  'Santa Clara': '圣克拉拉', Fremont: '弗里蒙特', Irvine: '欧文', Pasadena: '帕萨迪纳',
+  // 加拿大
+  Ontario: '安大略', Quebec: '魁北克', 'British Columbia': '不列颠哥伦比亚', Alberta: '艾伯塔',
+  Manitoba: '曼尼托巴', Saskatchewan: '萨斯喀彻温', Toronto: '多伦多', Montreal: '蒙特利尔',
+  Vancouver: '温哥华', Calgary: '卡尔加里', Edmonton: '埃德蒙顿', Ottawa: '渥太华',
+  Winnipeg: '温尼伯', 'Quebec City': '魁北克城', Hamilton: '哈密尔顿', Victoria: '维多利亚',
+  // 欧洲
+  London: '伦敦', England: '英格兰', Scotland: '苏格兰', Wales: '威尔士',
+  Manchester: '曼彻斯特', Birmingham: '伯明翰', Leeds: '利兹', Glasgow: '格拉斯哥',
+  Edinburgh: '爱丁堡', Liverpool: '利物浦', Bristol: '布里斯托尔', Cardiff: '卡迪夫',
+  Paris: '巴黎', 'Ile-de-France': '法兰西岛', 'Île-de-France': '法兰西岛', Marseille: '马赛',
+  Lyon: '里昂', Toulouse: '图卢兹', Nice: '尼斯', Nantes: '南特', Strasbourg: '斯特拉斯堡',
+  Berlin: '柏林', Bavaria: '巴伐利亚', Munich: '慕尼黑', Hamburg: '汉堡', Frankfurt: '法兰克福',
+  'Frankfurt am Main': '法兰克福', Cologne: '科隆', Stuttgart: '斯图加特', Dusseldorf: '杜塞尔多夫',
+  'Düsseldorf': '杜塞尔多夫', Dortmund: '多特蒙德', Essen: '埃森', Leipzig: '莱比锡',
+  Dresden: '德累斯顿', Hanover: '汉诺威', Hannover: '汉诺威', Nuremberg: '纽伦堡',
+  Amsterdam: '阿姆斯特丹', 'North Holland': '北荷兰', 'South Holland': '南荷兰',
+  Rotterdam: '鹿特丹', 'The Hague': '海牙', Utrecht: '乌得勒支', Eindhoven: '埃因霍温',
+  Brussels: '布鲁塞尔', Antwerp: '安特卫普', Ghent: '根特',
+  Zurich: '苏黎世', 'Zürich': '苏黎世', Geneva: '日内瓦', Bern: '伯尔尼', Basel: '巴塞尔',
+  Vienna: '维也纳', Salzburg: '萨尔茨堡', Graz: '格拉茨',
+  Madrid: '马德里', Catalonia: '加泰罗尼亚', Barcelona: '巴塞罗那', Valencia: '瓦伦西亚',
+  Seville: '塞维利亚', Bilbao: '毕尔巴鄂', Malaga: '马拉加', 'Málaga': '马拉加',
+  Rome: '罗马', Lombardy: '伦巴第', Milan: '米兰', Naples: '那不勒斯', Turin: '都灵',
+  Florence: '佛罗伦萨', Bologna: '博洛尼亚', Venice: '威尼斯',
+  Lisbon: '里斯本', Porto: '波尔图', Dublin: '都柏林', Cork: '科克',
+  Stockholm: '斯德哥尔摩', Gothenburg: '哥德堡', Malmo: '马尔默', 'Malmö': '马尔默',
+  Oslo: '奥斯陆', Bergen: '卑尔根', Copenhagen: '哥本哈根', Aarhus: '奥胡斯',
+  Helsinki: '赫尔辛基', Espoo: '埃斯波', Tampere: '坦佩雷', Reykjavik: '雷克雅未克',
+  Warsaw: '华沙', Krakow: '克拉科夫', 'Kraków': '克拉科夫', Gdansk: '格但斯克',
+  Prague: '布拉格', Brno: '布尔诺', Budapest: '布达佩斯', Bucharest: '布加勒斯特',
+  Sofia: '索非亚', Athens: '雅典', Thessaloniki: '塞萨洛尼基', Zagreb: '萨格勒布',
+  Belgrade: '贝尔格莱德', Bratislava: '布拉迪斯拉发', Ljubljana: '卢布尔雅那',
+  Tallinn: '塔林', Riga: '里加', Vilnius: '维尔纽斯', Kyiv: '基辅', Kiev: '基辅',
+  Moscow: '莫斯科', 'Saint Petersburg': '圣彼得堡', 'St Petersburg': '圣彼得堡',
+  Istanbul: '伊斯坦布尔', Ankara: '安卡拉', Izmir: '伊兹密尔',
+  // 亚太其他
+  Singapore: '新加坡', 'Kuala Lumpur': '吉隆坡', Selangor: '雪兰莪', Penang: '槟城',
+  Bangkok: '曼谷', 'Chiang Mai': '清迈', Phuket: '普吉', Jakarta: '雅加达', Surabaya: '泗水',
+  Manila: '马尼拉', Cebu: '宿务', 'Ho Chi Minh City': '胡志明市', Hanoi: '河内',
+  'Da Nang': '岘港', Mumbai: '孟买', Maharashtra: '马哈拉施特拉', Delhi: '德里',
+  'New Delhi': '新德里', Bengaluru: '班加罗尔', Bangalore: '班加罗尔', Chennai: '金奈',
+  Hyderabad: '海得拉巴', Pune: '浦那', Kolkata: '加尔各答', Ahmedabad: '艾哈迈达巴德',
+  Karachi: '卡拉奇', Lahore: '拉合尔', Islamabad: '伊斯兰堡', Dhaka: '达卡',
+  Colombo: '科伦坡', Kathmandu: '加德满都', Yangon: '仰光', Phnom: '金边',
+  'Phnom Penh': '金边', Vientiane: '万象', Ulaanbaatar: '乌兰巴托',
+  Sydney: '悉尼', 'New South Wales': '新南威尔士', Melbourne: '墨尔本',
+  Brisbane: '布里斯班', Queensland: '昆士兰', Perth: '珀斯', 'Western Australia': '西澳大利亚',
+  Adelaide: '阿德莱德', 'South Australia': '南澳大利亚', Canberra: '堪培拉',
+  Hobart: '霍巴特', Tasmania: '塔斯马尼亚', Auckland: '奥克兰', Wellington: '惠灵顿',
+  Christchurch: '基督城',
+  // 中东/拉美/非洲
+  Dubai: '迪拜', 'Abu Dhabi': '阿布扎比', Doha: '多哈', Riyadh: '利雅得', Jeddah: '吉达',
+  'Tel Aviv': '特拉维夫', Jerusalem: '耶路撒冷', Cairo: '开罗', Johannesburg: '约翰内斯堡',
+  'Cape Town': '开普敦', Lagos: '拉各斯', Nairobi: '内罗毕', Casablanca: '卡萨布兰卡',
+  'Sao Paulo': '圣保罗', 'São Paulo': '圣保罗', 'Rio de Janeiro': '里约热内卢',
+  Brasilia: '巴西利亚', 'Brasília': '巴西利亚', 'Buenos Aires': '布宜诺斯艾利斯',
+  Santiago: '圣地亚哥', Lima: '利马', Bogota: '波哥大', 'Bogotá': '波哥大',
+  'Mexico City': '墨西哥城', Guadalajara: '瓜达拉哈拉', Monterrey: '蒙特雷',
+};
+function zhPlace(part) {
+  const raw = String(part || '').trim();
+  if (!raw || /[\u4e00-\u9fff]/.test(raw)) return raw;
+  const stripped = raw.replace(/\s+(Prefecture|Province|State|City|Region|County|District)$/i, '').trim();
+  return placeZh[raw] || placeZh[stripped] || raw;
+}
 function placeName(x) {
   if (!x) return '';
   const parts = String(x.location || '').split(' · ').map((v) => v.trim()).filter(Boolean);
   if (parts.length) {
     if (x.country) parts[0] = x.country;
-    return [...new Set(parts)].join(' · ');
+    return [...new Set(parts.map(zhPlace))].join(' · ');
   }
-  return x.country || '';
+  return zhPlace(x.country || '');
 }
 
 async function req(path, options = {}) {
@@ -241,7 +365,7 @@ function renderRows() {
     && (country === 'all' || node.country_short === country)
     && (risk === 'all' || (node.risk_level || 'unknown') === risk)
     && (fav === 'all' || (fav === 'fav') === favorites.includes(node.id))
-    && [node.hostname, node.country, node.location, node.ip].join(' ').toLowerCase().includes(query)
+    && [node.hostname, node.country, node.location, placeName(node), node.ip].join(' ').toLowerCase().includes(query)
   )).sort((left, right) => (Number(activeNodeIds.has(right.id)) - Number(activeNodeIds.has(left.id))) || (Number(standbyIds.includes(right.id)) - Number(standbyIds.includes(left.id))));
   $('list-count').textContent = '槽位 ' + selectedSlot + ' 目录 · ' + list.length + ' / ' + state.nodes.length + ' 个节点 · 预备 ' + standbyIds.length + '/' + (state.data?.standby_target || 3);
   const pageSize = 20;

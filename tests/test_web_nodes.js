@@ -265,6 +265,11 @@ test('reveal button toggles credentials without opening the dialog', async () =>
 
 test('place name shows country region city from source, current follows slot, type badge fixed width', () => {
   assert.ok(app.includes('function placeName(x)'));
+  assert.ok(app.includes("Tokyo: '东京'"));
+  assert.ok(app.includes("California: '加利福尼亚'"));
+  assert.ok(app.includes("'Los Angeles': '洛杉矶'"));
+  assert.ok(app.includes("Seoul: '首尔'"));
+  assert.ok(app.includes('parts.map(zhPlace)'));
   assert.ok(app.includes("esc(placeName(node) || '未知地区')"));
   assert.ok(app.includes('renderCurrent(state.data);'));
   assert.ok(!app.includes('个槽位已连接'));
