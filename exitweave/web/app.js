@@ -23,6 +23,11 @@ const state = {
   credentialData: null,
   selectedSlot: Number(sessionStorage.getItem('exitweave-selected-slot')) || 1,
   connectionRequest: readConnectionRequest(),
+  pendingSlots: null,
+  pendingSlotsSaved: null,
+  slotsSaveChain: Promise.resolve(),
+  refreshSeq: 0,
+  renderedSeq: 0,
 };
 
 function readConnectionRequest() {
@@ -819,13 +824,35 @@ function renderCurrent(data) {
   }
 }
 
-function render(data) {
-  if (state.pendingSlots) {
-    data.enabled_slots = state.pendingSlots;
-    data.slots = (data.slots || []).map((s) => ({...s, enabled: s.slot <= state.pendingSlots,
-      exit: s.slot <= state.pendingSlots ? s.exit : null}));
-    if (state.selectedSlot > state.pendingSlots) state.selectedSlot = state.pendingSlots;
+
+function applyPendingSlots(data) {
+  if (!state.pendingSlots || !data) return data;
+  // POST 已成功且快照已确认目标数量：清除 pending，画面无变化。
+  if (state.pendingSlotsSaved === state.pendingSlots
+      && data.enabled_slots === state.pendingSlots) {
+    state.pendingSlots = null;
+    state.pendingSlotsSaved = null;
+    return data;
   }
+  const count = state.pendingSlots;
+  data.enabled_slots = count;
+  data.slots = (data.slots || []).map((slot) => ({...slot,
+    enabled: slot.slot <= count,
+    exit: slot.slot <= count ? slot.exit : null,
+    status: slot.slot <= count ? slot.status : 'down'}));
+  const connected = data.slots.filter((slot) => slot.enabled && slot.exit);
+  data.connected_slots = connected.length;
+  data.exit = connected[0]?.exit || null;
+  data.tunnel_status = connected[0]?.status || 'down';
+  if (state.selectedSlot > count) {
+    state.selectedSlot = count;
+    sessionStorage.setItem('exitweave-selected-slot', String(count));
+  }
+  return data;
+}
+
+function render(data) {
+  applyPendingSlots(data);
   state.data = data;
   if (pendingDelete.size) data.nodes = (data.nodes || []).filter((n) => !pendingDelete.has(n.id));
   if (pendingFav.size) {
@@ -899,11 +926,17 @@ function render(data) {
 
 async function refresh() {
   if (!state.token) return;
+  const seq = ++state.refreshSeq;
   try {
     const data = await req('/api/status');
+    // 乱序到达的旧快照直接丢弃，绝不覆盖已渲染的新状态（槽位数回跳根源）。
+    if (seq <= state.renderedSeq) return;
+    state.renderedSeq = seq;
     await reconcileConnectionTask(data.connection_task);
+    if (seq < state.renderedSeq) return;
     render(data);
   } catch (error) {
+    if (seq <= state.renderedSeq) return;
     if (state.connectionRequest || state.data?.connection_task?.running) {
       const startedAt = state.connectionRequest?.started_at || 0;
       if (startedAt && Date.now() - startedAt > 120000) {
@@ -1465,22 +1498,35 @@ function renderSlots(data) {
     select.innerHTML = Array.from({length: max}, (_, i) =>
       '<option value="' + (i + 1) + '">' + (i + 1) + ' 个</option>').join('');
   }
-  if (!state.pendingSlots) select.value = String(enabled);
+  const wanted = String(state.pendingSlots || enabled);
+  if (select.value !== wanted) select.value = wanted;
   const connectSelect = $('connect-slot');
-  connectSelect.innerHTML = slots.map((s) =>
+  const connectHtml = slots.map((s) =>
     '<option value="' + s.slot + '">槽位 ' + s.slot + (s.exit ? '（已连接，切换）' : '（空）') + '</option>').join('');
-  connectSelect.value = String(state.selectedSlot || 1);
+  if (connectSelect.dataset.html !== connectHtml) {
+    connectSelect.innerHTML = connectHtml;
+    connectSelect.dataset.html = connectHtml;
+  }
+  if (connectSelect.value !== String(state.selectedSlot || 1)) {
+    connectSelect.value = String(state.selectedSlot || 1);
+  }
   const tabs = $('slot-tabs');
   if (tabs) {
-    tabs.innerHTML = slots.map((s) => '<button type="button" role="tab" class="slot-tab'
+    const tabsHtml = slots.map((s) => '<button type="button" role="tab" class="slot-tab'
       + (s.slot === state.selectedSlot ? ' active' : '') + '" data-slot="' + s.slot
       + '" aria-selected="' + (s.slot === state.selectedSlot) + '">槽位 ' + s.slot
       + '<small>' + esc(s.exit ? ((placeName(s.exit) || '') + ' ' + (s.exit.ip || '')) : '空') + '</small></button>').join('');
-    tabs.querySelectorAll('.slot-tab').forEach((button) => {
-      button.onclick = () => selectSlot(Number(button.dataset.slot));
-    });
+    if (tabs.dataset.html !== tabsHtml) {
+      const tabScroll = tabs.scrollLeft;
+      tabs.innerHTML = tabsHtml;
+      tabs.dataset.html = tabsHtml;
+      tabs.scrollLeft = tabScroll;
+      tabs.querySelectorAll('.slot-tab').forEach((button) => {
+        button.onclick = () => selectSlot(Number(button.dataset.slot));
+      });
+    }
   }
-  $('slot-cards').innerHTML = slots.map((s) => {
+  const cardsHtml = slots.map((s) => {
     const exit = s.exit;
     return '<div class="slot-card' + (exit ? ' connected' : '') + (s.slot === state.selectedSlot ? ' selected' : '') + '" data-slot="' + s.slot + '" role="button" tabindex="0" aria-pressed="' + (s.slot === state.selectedSlot) + '"><span class="label">槽位 ' + s.slot
       + ' · SOCKS5 ' + s.socks_port + '</span><b>' + esc(exit ? (placeName(exit) || exit.hostname || '已连接') : '未连接') + '</b>'
@@ -1493,6 +1539,13 @@ function renderSlots(data) {
       + (exit ? '<button class="button danger small slot-disconnect" data-slot="' + s.slot + '">断开槽位 ' + s.slot + '</button>' : '')
       + '</div>';
   }).join('');
+  const cardsEl = $('slot-cards');
+  // 内容没变不重建 DOM：每秒轮询重建会重置滚动位置并重触发 hover，造成跳动。
+  if (cardsEl.dataset.html === cardsHtml) return;
+  const cardScroll = cardsEl.scrollTop;
+  cardsEl.innerHTML = cardsHtml;
+  cardsEl.dataset.html = cardsHtml;
+  cardsEl.scrollTop = cardScroll;
   document.querySelectorAll('.slot-disconnect').forEach((button) => {
     button.onclick = (event) => {
       event.stopPropagation();
@@ -1523,21 +1576,25 @@ async function disconnectSlot(slot) {
 }
 
 $('connect-slot').onchange = (event) => selectSlot(Number(event.target.value));
-$('enabled-slots').onchange = async (event) => {
+$('enabled-slots').onchange = (event) => {
   const count = Number(event.target.value);
   state.pendingSlots = count;
-  if (state.data) {
-    state.data.enabled_slots = count;
-    state.data.slots = (state.data.slots || []).map((s) => ({...s, enabled: s.slot <= count, exit: s.slot <= count ? s.exit : null}));
-    renderSlots(state.data);
-  }
+  state.pendingSlotsSaved = null;
+  // 点选瞬间整面板同步到目标数量（卡片/tab/活动出口/当前出口/目录），不跳不回退。
+  if (state.data) render(state.data);
   note('启用槽位数已设为 ' + count);
-  try {
-    await post('/api/slots', {enabled_slots: count});
-    if (state.pendingSlots === count) state.pendingSlots = null;
-  } catch (error) {
-    if (state.pendingSlots === count) state.pendingSlots = null;
-    note('保存失败：' + error.message, true);
-  }
-  refresh();
+  // 串行保存，避免快速连改时 POST 乱序到达后端；pending 直到快照确认才清除。
+  state.slotsSaveChain = state.slotsSaveChain.then(async () => {
+    try {
+      await post('/api/slots', {enabled_slots: count});
+      if (state.pendingSlots === count) state.pendingSlotsSaved = count;
+    } catch (error) {
+      if (state.pendingSlots === count) {
+        state.pendingSlots = null;
+        state.pendingSlotsSaved = null;
+        note('保存失败：' + error.message, true);
+      }
+    }
+    refresh();
+  });
 };

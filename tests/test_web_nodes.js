@@ -303,3 +303,41 @@ test('place name simplifies to city level with common names', () => {
     assert.ok(app.includes(text), text);
   }
 });
+
+test('pending slot count holds until a snapshot confirms it, never flickers back', () => {
+  const start = app.indexOf('function applyPendingSlots(data)');
+  const end = app.indexOf('\nfunction render(data)', start);
+  assert.ok(start >= 0 && end > start);
+  const context = {
+    state: { pendingSlots: 1, pendingSlotsSaved: null, selectedSlot: 3 },
+    sessionStorage: { setItem() {} },
+  };
+  const mk = (enabled) => ({
+    enabled_slots: enabled, connected_slots: 3,
+    slots: [1, 2, 3].map((slot) => ({ slot, enabled: slot <= enabled,
+      status: 'up', exit: { node_id: 'n' + slot } })),
+  });
+  // 旧快照（3）到达：仍显示目标 1，选中槽位钳制，连接数重算。
+  vm.runInNewContext(app.slice(start, end) + '; result = applyPendingSlots(mk(3));',
+    Object.assign(context, { mk }));
+  assert.equal(context.result.enabled_slots, 1);
+  assert.equal(context.result.connected_slots, 1);
+  assert.equal(context.result.slots.filter((s) => s.enabled).length, 1);
+  assert.equal(context.state.selectedSlot, 1);
+  assert.equal(context.state.pendingSlots, 1);
+  // POST 成功但快照仍旧：pending 不清除。
+  context.state.pendingSlotsSaved = 1;
+  vm.runInNewContext(app.slice(start, end) + '; result = applyPendingSlots(mk(3));', context);
+  assert.equal(context.result.enabled_slots, 1);
+  assert.equal(context.state.pendingSlots, 1);
+  // 快照确认 1：pending 清除，显示不变。
+  vm.runInNewContext(app.slice(start, end) + '; result = applyPendingSlots(mk(1));', context);
+  assert.equal(context.result.enabled_slots, 1);
+  assert.equal(context.state.pendingSlots, null);
+});
+
+test('status polling discards out-of-order snapshots and slot saves are serialized', () => {
+  assert.ok(app.includes('if (seq <= state.renderedSeq) return;'));
+  assert.ok(app.includes('state.slotsSaveChain = state.slotsSaveChain.then'));
+  assert.ok(app.includes('cardsEl.dataset.html === cardsHtml'));
+});

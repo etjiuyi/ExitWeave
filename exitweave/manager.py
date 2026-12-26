@@ -260,12 +260,14 @@ class ExitWeaveManager:
         if not 1 <= count <= config.MAX_SLOTS:
             raise ValueError(f'启用槽位数必须为 1-{config.MAX_SLOTS}')
         with self._connection_lock:
-            for slot in self.slots[count:]:
-                if slot.exit:
-                    self._disconnect_slot(slot)
+            # 先落目标数量再断开多余槽位：状态快照立刻确认新数量，
+            # 面板 pending 随即清除，不等慢速断开/协议重启。
             with self.lock:
                 self.enabled_slots = count
                 self._save_slot_state()
+            for slot in self.slots[count:]:
+                if slot.exit:
+                    self._disconnect_slot(slot)
             self._event(f'启用槽位数已设为 {count}')
             if self._connected_slots():
                 self._start_protocols_safely()
