@@ -185,6 +185,11 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
                 filename = WEB_DIR / "index.html"
             elif path in {"/app.js", "/style.css"}:
                 filename = WEB_DIR / path.lstrip("/")
+            elif path.startswith("/assets/") and Path(path).suffix in {".webp", ".png", ".jpg", ".svg"} and ".." not in path:
+                filename = WEB_DIR / path.lstrip("/")
+                if not filename.resolve().is_relative_to((WEB_DIR / "assets").resolve()):
+                    self.send_error(404)
+                    return
             else:
                 self.send_error(404)
                 return
@@ -193,7 +198,7 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             except OSError:
                 self.send_error(503, "Web 文件尚未准备好")
                 return
-            mime = "text/html; charset=utf-8" if filename.suffix == ".html" else "text/javascript; charset=utf-8" if filename.suffix == ".js" else "text/css; charset=utf-8"
+            mime = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml"}.get(filename.suffix, "application/octet-stream")
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
