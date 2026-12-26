@@ -415,26 +415,69 @@ function login(message = '') {
   closeUtilityMenu();
   closeUtilityDialogs();
   $('login-error').textContent = message;
+  if (message) showToast(message, true);
   const dialog = $('token-dialog');
   if (!dialog.open) dialog.showModal();
 }
 
+// 所有提醒统一走视口右上角悬浮 toast：position:fixed 浮在面板外层，
+// 不占位、不挤压任何板块/按钮，页面滚动到任何位置都固定在右上角。
+// 用 popover 顶层保证弹窗（modal dialog）打开时也能浮在最上层。
 function showToast(message, bad = false) {
-  const toast = $('toast');
-  toast.textContent = message;
-  toast.classList.toggle('bad', bad);
-  toast.classList.add('visible');
-  clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => toast.classList.remove('visible'), 5000);
+  if (!message) return;
+  const stack = $('toast-stack');
+  if (!stack) return;
+  // 相同文案已在显示（如轮询反复报错）只续时，不堆叠刷屏。
+  for (const item of stack.children) {
+    if (item.dataset.message === message && item.classList.contains('bad') === !!bad) {
+      clearTimeout(item._timer);
+      item._timer = setTimeout(() => dismissToast(item), bad ? 7000 : 5000);
+      return;
+    }
+  }
+  const item = document.createElement('div');
+  item.className = 'toast-item' + (bad ? ' bad' : '');
+  item.dataset.message = message;
+  item.setAttribute('role', bad ? 'alert' : 'status');
+  const text = document.createElement('span');
+  text.textContent = message;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'toast-close';
+  close.setAttribute('aria-label', '关闭提醒');
+  close.textContent = '✕';
+  close.onclick = () => dismissToast(item);
+  item.append(text, close);
+  stack.append(item);
+  while (stack.children.length > 5) dismissToast(stack.firstElementChild, true);
+  if (stack.showPopover) {
+    try {
+      // 弹窗在 toast 之后打开时会盖住它；新提醒时重开 popover 提到弹窗之上。
+      if (stack.matches(':popover-open') && document.querySelector('dialog[open]')) stack.hidePopover();
+      if (!stack.matches(':popover-open')) stack.showPopover();
+    } catch (e) { /* 不支持时退回普通 fixed 层 */ }
+  }
+  requestAnimationFrame(() => item.classList.add('visible'));
+  item._timer = setTimeout(() => dismissToast(item), bad ? 7000 : 5000);
+}
+
+function dismissToast(item, immediate = false) {
+  if (!item || !item.isConnected) return;
+  clearTimeout(item._timer);
+  const stack = item.parentElement;
+  const done = () => {
+    item.remove();
+    if (stack && !stack.children.length && stack.hidePopover && stack.matches(':popover-open')) {
+      try { stack.hidePopover(); } catch (e) { /* ignore */ }
+    }
+  };
+  if (immediate) { done(); return; }
+  item.classList.remove('visible');
+  setTimeout(done, 250);
 }
 
 function note(message, bad = false) {
-  const element = $('notice');
-  element.textContent = message;
-  element.classList.toggle('bad', bad);
-  element.classList.remove('hidden');
-  setTimeout(() => element.classList.add('hidden'), 5000);
-  if (document.querySelector('.utility-dialog[open]')) showToast(message, bad);
+  showToast(message, bad);
 }
 
 function syncActionButtons() {
@@ -1046,7 +1089,7 @@ $('token-form').onsubmit = async (event) => {
     $('token-input').value = '';
     refresh();
   } catch (error) {
-    $('login-error').textContent = error.message;
+    $('login-error').textContent = error.message; showToast(error.message, true);
   } finally {
     button.disabled = false; button.textContent = '进入面板';
   }
@@ -1402,6 +1445,7 @@ $('proxy-use-client-ip').onclick = () => {
   const address = state.data?.client_ip;
   if (!address || address.includes(':') || address.startsWith('127.')) {
     $('proxy-settings-error').textContent = '无法获取可用的公网 IPv4，请手动填写连接设备的公网 IPv4。';
+    showToast('无法获取可用的公网 IPv4，请手动填写连接设备的公网 IPv4。', true);
     return;
   }
   $('proxy-allowed-sources').value = address + '/32';
@@ -1430,7 +1474,7 @@ $('proxy-settings-form').onsubmit = async (event) => {
     if (state.data) renderExitRow(state.data);
     refresh();
   } catch (error) {
-    $('proxy-settings-error').textContent = error.message;
+    $('proxy-settings-error').textContent = error.message; showToast('代理设置保存失败：' + error.message, true);
   } finally {
     button.disabled = false;
     button.textContent = '保存设置';
@@ -1445,7 +1489,7 @@ $('protocol-domain-save').onclick = async () => {
     await post('/api/protocol/settings', { domain: $('protocol-domain').value.trim() });
     refresh();
   } catch (error) {
-    $('protocol-settings-status').textContent = error.message;
+    $('protocol-settings-status').textContent = error.message; showToast(error.message, true);
   } finally {
     button.disabled = false;
   }
@@ -1459,7 +1503,7 @@ $('protocol-certificate-button').onclick = async () => {
     await refresh();
     $('protocol-settings-status').textContent = '证书已申请。连接 VPN 节点后即可使用协议和订阅。';
   } catch (error) {
-    $('protocol-settings-status').textContent = error.message;
+    $('protocol-settings-status').textContent = error.message; showToast(error.message, true);
   } finally {
     button.disabled = false;
     button.textContent = '申请 HTTPS 证书';
