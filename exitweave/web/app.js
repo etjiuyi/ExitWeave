@@ -44,6 +44,16 @@ const labels = {
   unknown: '未知',
 };
 const riskLabels = { low: '低风险', medium: '中风险', high: '高风险', unknown: '风险未知' };
+// 节点名称：来源有哪层显示哪层（国家·省/州·市），缺失不编造。
+function placeName(x) {
+  if (!x) return '';
+  const parts = String(x.location || '').split(' · ').map((v) => v.trim()).filter(Boolean);
+  if (parts.length) {
+    if (x.country) parts[0] = x.country;
+    return [...new Set(parts)].join(' · ');
+  }
+  return x.country || '';
+}
 
 async function req(path, options = {}) {
   const controller = new AbortController();
@@ -179,6 +189,7 @@ function selectSlot(slot) {
     $('residential-toggle').checked = !!slotSettings(state.data, slot).residential_only;
     renderSlots(state.data);
     renderExitRow(state.data);
+    renderCurrent(state.data);
   }
   renderRows();
 }
@@ -230,7 +241,7 @@ function renderRows() {
     && (country === 'all' || node.country_short === country)
     && (risk === 'all' || (node.risk_level || 'unknown') === risk)
     && (fav === 'all' || (fav === 'fav') === favorites.includes(node.id))
-    && [node.hostname, node.country, node.ip].join(' ').toLowerCase().includes(query)
+    && [node.hostname, node.country, node.location, node.ip].join(' ').toLowerCase().includes(query)
   )).sort((left, right) => (Number(activeNodeIds.has(right.id)) - Number(activeNodeIds.has(left.id))) || (Number(standbyIds.includes(right.id)) - Number(standbyIds.includes(left.id))));
   $('list-count').textContent = '槽位 ' + selectedSlot + ' 目录 · ' + list.length + ' / ' + state.nodes.length + ' 个节点 · 预备 ' + standbyIds.length + '/' + (state.data?.standby_target || 3);
   const pageSize = 20;
@@ -248,7 +259,7 @@ function renderRows() {
   }
   $('node-rows').innerHTML = pageList.length ? pageList.map((node) => (
     '<tr' + (activeNodeIds.has(node.id) ? ' class="active-node-row"' : (standbyIds.includes(node.id) ? ' class="standby-node-row"' : '')) + '><td><b>'
-    + esc(node.country || '未知地区') + '</b><small>' + esc(node.hostname)
+    + esc(placeName(node) || '未知地区') + '</b><small>' + esc(node.hostname)
     + '</small></td><td><code>' + esc(node.ip)
     + '</code></td><td><span class="type ' + esc(node.ip_type || 'unknown') + '">'
     + (labels[node.ip_type] || labels.unknown) + '<small>'
@@ -484,7 +495,7 @@ function renderExitRow(data) {
   $('exit-heading').textContent = 'SOCKS5 连接（槽位 ' + slot + '）';
   $('empty-exit').classList.add('hidden');
   $('active-exit').classList.remove('hidden');
-  $('exit-name').textContent = exit ? (exit.hostname || '已连接') : '未连接';
+  $('exit-name').textContent = exit ? (placeName(exit) || exit.hostname || '已连接') : '未连接';
   $('exit-ip').textContent = exit
     ? (exit.ip || '—') + ' · ' + (labels[exit.ip_type] || labels.unknown)
     : '槽位 ' + slot + ' 未连接';
@@ -498,6 +509,20 @@ function renderExitRow(data) {
   $('proxy-help').textContent = exit?.remote_enabled
     ? '远程连接使用上方 VPS 地址，需要用户名和密码。SOCKS5 本身不加密认证信息，仅支持 TCP。'
     : '当前代理仅供 VPS 内部使用。需要其他设备连接时，请打开右上角“设置”中的“远程代理”。';
+}
+
+function renderCurrent(data) {
+  const entry = selectedSlotEntry(data);
+  const exit = entry?.exit || null;
+  if (exit) {
+    $('current-node').textContent = placeName(exit) || exit.hostname || '已连接';
+    $('current-ip').textContent = (exit.ip || '—') + ' · ' + (labels[exit.ip_type] || labels.unknown);
+    $('current-port').textContent = entry.socks_port || exit.port || '—';
+  } else {
+    $('current-node').textContent = '未连接';
+    $('current-ip').textContent = '槽位 ' + (state.selectedSlot || 1) + ' 等待选择节点';
+    $('current-port').textContent = entry?.socks_port || '—';
+  }
 }
 
 function render(data) {
@@ -567,16 +592,7 @@ function render(data) {
     : activeExit && tunnelState === 'up' ? '出口已连接' : '尚未连接';
   $('connection-pill').className = 'pill ' + (switching || tunnelState === 'connecting' ? 'working'
     : activeExit && tunnelState === 'up' ? 'good' : 'muted');
-  if (activeExit) {
-    $('current-node').textContent = (data.connected_slots || 1) + ' 个槽位已连接';
-    $('current-ip').textContent = (activeExit.ip || '—') + ' · '
-      + (labels[activeExit.ip_type] || labels.unknown);
-    $('current-port').textContent = (data.slots || []).filter((x) => x.exit).map((x) => x.socks_port).join(', ') || activeExit.port;
-  } else {
-    $('current-node').textContent = '未连接';
-    $('current-ip').textContent = '等待选择节点';
-    $('current-port').textContent = '—';
-  }
+  renderCurrent(data);
   renderExitRow(data);
   if (!data.platform_supported) note(data.platform_reason || '当前平台不支持真实隧道', true);
   else if (data.error) note(data.error, true);
@@ -727,7 +743,7 @@ function loadRoutingSlot(slot) {
   $('routing-residential').checked = !!r.residential_only;
   const entry = (state.data?.slots || []).find((x) => x.slot === slot);
   $('routing-current').textContent = entry?.exit
-    ? ('槽位 ' + slot + ' 当前出口：' + (entry.exit.country || '') + ' ' + (entry.exit.ip || ''))
+    ? ('槽位 ' + slot + ' 当前出口：' + (placeName(entry.exit) || '') + ' ' + (entry.exit.ip || ''))
     : '槽位 ' + slot + ' 当前出口：未连接';
   const counts = state.data?.country_counts || {};
   $('routing-country').innerHTML = Object.entries(counts).sort((a,b)=>b[1].count-a[1].count).map(([code,v]) => '<option value="' + code + '">' + v.country + ' (' + v.count + ')</option>').join('');
@@ -1165,7 +1181,7 @@ function renderSlots(data) {
     tabs.innerHTML = slots.map((s) => '<button type="button" role="tab" class="slot-tab'
       + (s.slot === state.selectedSlot ? ' active' : '') + '" data-slot="' + s.slot
       + '" aria-selected="' + (s.slot === state.selectedSlot) + '">槽位 ' + s.slot
-      + '<small>' + esc(s.exit ? ((s.exit.country || '') + ' ' + (s.exit.ip || '')) : '空') + '</small></button>').join('');
+      + '<small>' + esc(s.exit ? ((placeName(s.exit) || '') + ' ' + (s.exit.ip || '')) : '空') + '</small></button>').join('');
     tabs.querySelectorAll('.slot-tab').forEach((button) => {
       button.onclick = () => selectSlot(Number(button.dataset.slot));
     });
@@ -1173,8 +1189,8 @@ function renderSlots(data) {
   $('slot-cards').innerHTML = slots.map((s) => {
     const exit = s.exit;
     return '<div class="slot-card' + (exit ? ' connected' : '') + (s.slot === state.selectedSlot ? ' selected' : '') + '" data-slot="' + s.slot + '" role="button" tabindex="0" aria-pressed="' + (s.slot === state.selectedSlot) + '"><span class="label">槽位 ' + s.slot
-      + ' · SOCKS5 ' + s.socks_port + '</span><b>' + esc(exit ? (exit.hostname || '已连接') : '未连接') + '</b>'
-      + '<small>' + esc(exit ? ((exit.country || '') + ' ' + (exit.ip || '')) : '从节点列表连接，或选槽位后连接') + '</small>'
+      + ' · SOCKS5 ' + s.socks_port + '</span><b>' + esc(exit ? (placeName(exit) || exit.hostname || '已连接') : '未连接') + '</b>'
+      + '<small>' + esc(exit ? ((exit.hostname || '') + ' ' + (exit.ip || '')) : '从节点列表连接，或选槽位后连接') + '</small>'
       + '<small>状态：' + esc(exit ? s.status : '空闲') + ' · 预备 ' + (s.standby_node_ids || []).length + '/3</small>'
       + '<small>设置：' + esc(({auto:'自动',favorites:'仅收藏',fixed_ip:'固定IP',fixed_region:'固定地区'})[s.settings?.mode] || '自动')
       + (s.settings?.force_country ? ' ' + esc(s.settings.force_country) : '')
@@ -1206,7 +1222,7 @@ async function disconnectSlot(slot) {
     if (entry) { entry.exit = null; entry.status = 'down'; }
     state.data.connected_slots = state.data.slots.filter((s) => s.exit).length;
     if (!state.data.connected_slots) state.data.exit = null;
-    renderSlots(state.data); renderExitRow(state.data); renderRows(); note('槽位 ' + slot + ' 已断开');
+    renderSlots(state.data); renderExitRow(state.data); renderCurrent(state.data); renderRows(); note('槽位 ' + slot + ' 已断开');
   }
   try { await post('/api/disconnect', {slot}); refresh(); }
   catch (error) { note(error.message, true); refresh(); }

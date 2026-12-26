@@ -33,6 +33,7 @@ test('connected node is shown first and clearly marked in the directory', () => 
     $: (id) => elements[id],
     document: { querySelectorAll: () => [] },
     esc: (value) => String(value ?? ''),
+    placeName: (x) => x?.location || x?.country || '',
   };
   vm.runInNewContext('let nodePage = 1; const pendingFav = new Map(); const pendingDelete = new Set();' + renderRowsSource + '; renderRows();', context);
 
@@ -103,6 +104,7 @@ test('risk badge and session count are shown for nodes', () => {
     $: (id) => elements[id],
     document: { querySelectorAll: () => [] },
     esc: (value) => String(value ?? ''),
+    placeName: (x) => x?.location || x?.country || '',
   };
   vm.runInNewContext('let nodePage = 1; const pendingFav = new Map(); const pendingDelete = new Set();' + renderRowsSource + '; renderRows();', context);
   assert.match(elements['node-rows'].innerHTML, /risky\.example/);
@@ -137,6 +139,7 @@ test('directory filters by selected slot settings and standby', () => {
     $: (id) => elements[id],
     document: { querySelectorAll: () => [] },
     esc: (value) => String(value ?? ''),
+    placeName: (x) => x?.location || x?.country || '',
   };
   vm.runInNewContext('let nodePage = 1; const pendingFav = new Map(); const pendingDelete = new Set();' + renderRowsSource + '; renderRows();', context);
   assert.match(elements['node-rows'].innerHTML, /kr\.example/);
@@ -172,6 +175,7 @@ test('directory hides nodes connected in other slots, keeps own', () => {
     $: (id) => elements[id],
     document: { querySelectorAll: () => [] },
     esc: (value) => String(value ?? ''),
+    placeName: (x) => x?.location || x?.country || '',
   };
   vm.runInNewContext('let nodePage = 1; const pendingFav = new Map(); const pendingDelete = new Set();' + renderRowsSource + '; renderRows();', context);
   assert.doesNotMatch(elements['node-rows'].innerHTML, /a\.example/);
@@ -193,6 +197,7 @@ test('homepage SOCKS5 row follows selected slot, unconnected shows port', () => 
       { slot: 1, username: 'u1', password: 'p1' },
       { slot: 2, username: 'u2', password: 'p2' } ] } },
     labels: { residential: '家宽住宅', unknown: '未知' },
+    placeName: (x) => x?.location || x?.country || '',
     $: (id) => elements[id],
   };
   const data = { proxy_settings: { remote_enabled: true, public_host: 'vps.example.com' },
@@ -256,4 +261,13 @@ test('reveal button toggles credentials without opening the dialog', async () =>
   await vm.runInNewContext(src + '; toggleCredentials();', context);
   assert.equal(context.state.shown, true);
   assert.equal(fetches, 1, 'cached credentials are reused');
+});
+
+test('place name shows country region city from source, current follows slot, type badge fixed width', () => {
+  assert.ok(app.includes('function placeName(x)'));
+  assert.ok(app.includes("esc(placeName(node) || '未知地区')"));
+  assert.ok(app.includes('renderCurrent(state.data);'));
+  assert.ok(!app.includes('个槽位已连接'));
+  const css = fs.readFileSync(path.join(__dirname, '..', 'exitweave', 'web', 'style.css'), 'utf8');
+  assert.match(css, /\.type\{[^}]*width:92px/);
 });
