@@ -204,3 +204,29 @@ class NodePoolAndRiskTests(unittest.TestCase):
         self.assertEqual(clean["ip_type"], "residential")
         self.assertNotEqual(flagged["ip_type"], "residential")
         self.assertIn(flagged["risk_level"], {"medium", "high"})
+
+
+class ChinesePlaceTests(unittest.TestCase):
+    def test_country_zh_by_code_and_name(self):
+        self.assertEqual(nodes.country_zh("LA", "Lao People's Democratic Republic"), "老挝")
+        self.assertEqual(nodes.country_zh("HR", "Croatia/Hrvatska"), "克罗地亚")
+        self.assertEqual(nodes.country_zh("EU", "European Union"), "欧盟")
+        self.assertEqual(nodes.country_zh("", "Latvia"), "拉脱维亚")
+        self.assertEqual(nodes.country_zh("GD", "Grenada"), "格林纳达")
+        node = row_to_node({"#HostName": "a", "IP": "8.8.8.8",
+                            "CountryLong": "Ecuador", "CountryShort": "EC"},
+                           "remote 8.8.8.8 1194 udp")
+        self.assertEqual(node["country"], "厄瓜多尔")
+
+    def test_zh_locations_batch(self):
+        payload = [{"status": "success", "country": "美国", "countryCode": "US",
+                    "regionName": "密歇根州", "city": "皇家奥克", "query": "8.8.8.8"},
+                   {"status": "fail", "query": "1.1.1.1"}]
+        with patch.object(nodes, "provider_json", return_value=payload) as fetch:
+            result = nodes.zh_locations(["8.8.8.8", "1.1.1.1"])
+        self.assertEqual(result, {"8.8.8.8": "美国 · 密歇根州 · 皇家奥克"})
+        self.assertIn("lang=zh-CN", fetch.call_args.args[0].full_url)
+
+    def test_zh_locations_failure_returns_empty(self):
+        with patch.object(nodes, "provider_json", return_value=None):
+            self.assertEqual(nodes.zh_locations(["8.8.8.8"]), {})

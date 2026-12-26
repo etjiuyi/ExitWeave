@@ -276,3 +276,22 @@ test('place name shows country region city from source, current follows slot, ty
   const css = fs.readFileSync(path.join(__dirname, '..', 'exitweave', 'web', 'style.css'), 'utf8');
   assert.match(css, /\.type\{[^}]*width:92px/);
 });
+
+test('residual English places and country filter are Chinese', () => {
+  for (const [en, zh] of [['Royal Oak', '皇家奥克'], ['Toyohashi', '丰桥'],
+    ['Gresham', '格雷舍姆'], ['Ashburn', '阿什本'], ['Beaverton', '比弗顿'],
+    ['Anchorage', '安克雷奇'], ['Port Coquitlam', '高贵林港'],
+    ['Gyeonggi-do', '京畿道'], ['Seongnam-si', '城南'], ['Jeollabuk-do', '全罗北道'],
+    ['Iksan', '益山'], ['Gyeongsangbuk-do', '庆尚北道'], ['Pohang', '浦项'],
+    ['Cheongju-si', '清州'], ['Chungju', '忠州'], ['Jeonju-si', '全州'],
+    ['Chungcheongnam-do', '忠清南道'], ['Cheongyang', '青阳'],
+    ["Lao People's Democratic Republic", '老挝'], ['Latvia', '拉脱维亚'],
+    ['Croatia/Hrvatska', '克罗地亚'], ['Ecuador', '厄瓜多尔'], ['Estonia', '爱沙尼亚'],
+    ['European Union', '欧盟'], ['Grenada', '格林纳达']]) {
+    assert.ok(app.includes(`${!/^[A-Za-z]+$/.test(en) ? `'${en}'` : en}: '${zh}'`)
+      || app.includes(`"${en}": '${zh}'`), en);
+  }
+  assert.ok(app.includes("new Intl.DisplayNames(['zh-CN'], { type: 'region' })"));
+  assert.ok(app.includes('zhCountry(node.country_short, node.country)'));
+  assert.ok(app.includes('zhCountry(code, v.country)'));
+});

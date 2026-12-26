@@ -162,21 +162,140 @@ const placeZh = {
   Brasilia: '巴西利亚', 'Brasília': '巴西利亚', 'Buenos Aires': '布宜诺斯艾利斯',
   Santiago: '圣地亚哥', Lima: '利马', Bogota: '波哥大', 'Bogotá': '波哥大',
   'Mexico City': '墨西哥城', Guadalajara: '瓜达拉哈拉', Monterrey: '蒙特雷',
+  // 残留英文补全：日韩美加常见省市（含 -do/-si 等后缀原名）
+  Toyohashi: '丰桥', 'Royal Oak': '皇家奥克', Gresham: '格雷舍姆', Ashburn: '阿什本',
+  Beaverton: '比弗顿', Anchorage: '安克雷奇', 'Port Coquitlam': '高贵林港',
+  'Gyeonggi-do': '京畿道', 'Seongnam-si': '城南', 'Jeollabuk-do': '全罗北道',
+  Iksan: '益山', 'Gyeongsangbuk-do': '庆尚北道', Pohang: '浦项',
+  'Cheongju-si': '清州', Chungju: '忠州', 'Jeonju-si': '全州',
+  'Chungcheongnam-do': '忠清南道', Cheongyang: '青阳',
+  'Chungcheongbuk-do': '忠清北道', 'Jeollanam-do': '全罗南道',
+  'Gyeongsangnam-do': '庆尚南道', 'Gangwon-do': '江原道', 'Jeju-do': '济州道',
+  Jeollabuk: '全罗北道', Jeollanam: '全罗南道', Gyeongsangbuk: '庆尚北道',
+  Gyeongsangnam: '庆尚南道', Chungcheongbuk: '忠清北道', Chungcheongnam: '忠清南道',
+  Gyeonggi: '京畿道', Gangwon: '江原道',
+  Gimhae: '金海', Gumi: '龟尾', Jinju: '晋州', Gunsan: '群山', Mokpo: '木浦',
+  Yeosu: '丽水', Suncheon: '顺天', Gyeongju: '庆州', Andong: '安东', Gangneung: '江陵',
+  Wonju: '原州', Chuncheon: '春川', Sokcho: '束草', Pyeongtaek: '平泽', Hwaseong: '华城',
+  Namyangju: '南杨州', Uijeongbu: '议政府', Siheung: '始兴', Gimpo: '金浦',
+  Gwangmyeong: '光明', Hanam: '河南', Osan: '乌山', Yangju: '杨州', Icheon: '利川',
+  Anseong: '安城', Guri: '九里', Pocheon: '抱川', Uiwang: '仪旺', Yangsan: '梁山',
+  Geoje: '巨济', Tongyeong: '统营', Sacheon: '泗川', Miryang: '密阳', Gimcheon: '金泉',
+  Gyeongsan: '庆山', Yeongju: '荣州', Sangju: '尚州', Mungyeong: '闻庆', Boryeong: '保宁',
+  Asan: '牙山', Seosan: '瑞山', Nonsan: '论山', Gyeryong: '鸡龙', Dangjin: '唐津',
+  Jecheon: '堤川', Eumseong: '阴城', Jincheon: '镇川', Goesan: '槐山', Okcheon: '沃川',
+  Yeongdong: '永同', Jeongeup: '井邑', Namwon: '南原', Gimje: '金堤', Wanju: '完州',
+  Hwasun: '和顺', Muan: '务安', Haenam: '海南', 'Seogwipo': '西归浦',
+  // 日本更多城市
+  Utsunomiya: '宇都宫', Maebashi: '前桥', Mito: '水户', Tsukuba: '筑波', Funabashi: '船桥',
+  Ichikawa: '市川', Matsudo: '松户', Kashiwa: '柏', Sagamihara: '相模原', Fujisawa: '藤泽',
+  Yokosuka: '横须贺', Hachioji: '八王子', Machida: '町田', Niigata: '新潟', Nagaoka: '长冈',
+  Kanazawa: '金泽', Toyama: '富山', Fukui: '福井', Nagano: '长野', Matsumoto: '松本',
+  Kofu: '甲府', Shizuoka: '静冈', Hamamatsu: '滨松', Numazu: '沼津', Fuji: '富士',
+  Gifu: '岐阜', Ogaki: '大垣', Tsu: '津', Yokkaichi: '四日市', Otsu: '大津',
+  Toyonaka: '丰中', Suita: '吹田', Hirakata: '枚方', Higashiosaka: '东大阪',
+  Nishinomiya: '西宫', Amagasaki: '尼崎', Himeji: '姬路', Nara: '奈良', Wakayama: '和歌山',
+  Okayama: '冈山', Kurashiki: '仓敷', Fukuyama: '福山', Kure: '吴', Shimonoseki: '下关',
+  Yamaguchi: '山口', Tokushima: '德岛', Takamatsu: '高松', Matsuyama: '松山', Kochi: '高知',
+  Kitakyushu: '北九州', Kurume: '久留米', Nagasaki: '长崎', Sasebo: '佐世保', Kumamoto: '熊本',
+  Oita: '大分', Miyazaki: '宫崎', Kagoshima: '鹿儿岛', Naha: '那霸', Asahikawa: '旭川',
+  Hakodate: '函馆', Obihiro: '带广', Kushiro: '钏路', Aomori: '青森', Morioka: '盛冈',
+  Akita: '秋田', Yamagata: '山形', Fukushima: '福岛', Koriyama: '郡山', Iwaki: '磐城',
+  // 美国更多城市
+  'Ann Arbor': '安娜堡', Troy: '特洛伊', Sterling: '斯特灵', Reston: '雷斯顿',
+  Herndon: '赫恩登', Chantilly: '尚蒂伊', Fairfax: '费尔法克斯', Arlington: '阿灵顿',
+  Alexandria: '亚历山德里亚', 'Falls Church': '福尔斯彻奇', Leesburg: '利斯堡',
+  Hillsboro: '希尔斯伯勒', Tigard: '泰格德', Gresham: '格雷舍姆', Bend: '本德',
+  Eugene: '尤金', Salem: '塞勒姆', Spokane: '斯波坎', Tacoma: '塔科马',
+  Bellevue: '贝尔维尤', Redmond: '雷德蒙德', Kirkland: '柯克兰', Renton: '伦顿',
+  Everett: '埃弗里特', Vancouver: '温哥华', Boise: '博伊西', Reno: '里诺',
+  'Salt Lake': '盐湖城', Provo: '普罗沃', Ogden: '奥格登', Tucson: '图森', Mesa: '梅萨',
+  Chandler: '钱德勒', Scottsdale: '斯科茨代尔', Tempe: '坦佩', Gilbert: '吉尔伯特',
+  Albuquerque: '阿尔伯克基', 'Colorado Springs': '科罗拉多斯普林斯', Boulder: '博尔德',
+  'Fort Collins': '柯林斯堡', Aurora: '奥罗拉', 'El Paso': '埃尔帕索', Plano: '普莱诺',
+  Irving: '欧文', Garland: '加兰', Frisco: '弗里斯科', McKinney: '麦金尼', Denton: '登顿',
+  'Fort Worth': '沃斯堡', Arlington: '阿灵顿', 'Corpus Christi': '科珀斯克里斯蒂',
+  Lubbock: '拉伯克', Amarillo: '阿马里洛', Tulsa: '塔尔萨', Norman: '诺曼',
+  'Little Rock': '小石城', Jackson: '杰克逊', Birmingham: '伯明翰', Huntsville: '亨茨维尔',
+  Montgomery: '蒙哥马利', Knoxville: '诺克斯维尔', Chattanooga: '查塔努加',
+  Lexington: '列克星敦', Louisville: '路易斯维尔', Evansville: '埃文斯维尔',
+  'Fort Wayne': '韦恩堡', 'South Bend': '南本德', 'Grand Rapids': '大急流城',
+  Lansing: '兰辛', Flint: '弗林特', Toledo: '托莱多', Akron: '阿克伦', Dayton: '代顿',
+  'Des Moines': '得梅因', 'Cedar Rapids': '锡达拉皮兹', Omaha: '奥马哈', Lincoln: '林肯',
+  Wichita: '威奇托', Topeka: '托皮卡', Fargo: '法戈', Sioux: '苏', 'Sioux Falls': '苏瀑',
+  Billings: '比林斯', Missoula: '米苏拉', Cheyenne: '夏延', Juneau: '朱诺', Fairbanks: '费尔班克斯',
+  Honolulu: '檀香山', Hilo: '希洛', Anchorage: '安克雷奇',
+  // 加拿大更多
+  Surrey: '素里', Burnaby: '本拿比', Richmond: '列治文', Coquitlam: '高贵林',
+  Langley: '兰里', Kelowna: '基洛纳', Nanaimo: '纳奈莫', Kamloops: '坎卢普斯',
+  'Prince George': '乔治王子城', Mississauga: '密西沙加', Brampton: '宾顿',
+  Markham: '万锦', Vaughan: '旺市', Kitchener: '基奇纳', London: '伦敦',
+  Windsor: '温莎', Oshawa: '奥沙瓦', Burlington: '伯灵顿', Oakville: '奥克维尔',
+  Barrie: '巴里', Kingston: '金斯顿', Guelph: '圭尔夫', Cambridge: '剑桥',
+  Waterloo: '滑铁卢', Whitby: '惠特比', Ajax: '阿贾克斯', Pickering: '皮克林',
+  Laval: '拉瓦尔', Gatineau: '加蒂诺', Longueuil: '隆格伊', Sherbrooke: '舍布鲁克',
+  'Saguenay': '萨格奈', Levis: '莱维', 'Lévis': '莱维', 'Trois-Rivieres': '三河市',
+  Regina: '里贾纳', Saskatoon: '萨斯卡通', 'New Brunswick': '新不伦瑞克',
+  'Nova Scotia': '新斯科舍', Halifax: '哈利法克斯', 'Prince Edward Island': '爱德华王子岛',
+  Charlottetown: '夏洛特敦', 'Newfoundland and Labrador': '纽芬兰和拉布拉多',
+  "St. John's": '圣约翰斯', 'Northwest Territories': '西北地区', Yukon: '育空',
+  Nunavut: '努纳武特', Whitehorse: '怀特霍斯', Yellowknife: '耶洛奈夫',
+  // 国家英文名兜底（筛选/目录）
+  "Lao People's Democratic Republic": '老挝', Laos: '老挝', Latvia: '拉脱维亚',
+  'Croatia/Hrvatska': '克罗地亚', Croatia: '克罗地亚', Ecuador: '厄瓜多尔',
+  Estonia: '爱沙尼亚', 'European Union': '欧盟', Grenada: '格林纳达',
+  Lithuania: '立陶宛', Slovenia: '斯洛文尼亚', Slovakia: '斯洛伐克',
+  Serbia: '塞尔维亚', Bulgaria: '保加利亚', Peru: '秘鲁', Uruguay: '乌拉圭',
+  Paraguay: '巴拉圭', Bolivia: '玻利维亚', Venezuela: '委内瑞拉', Panama: '巴拿马',
+  'Costa Rica': '哥斯达黎加', Guatemala: '危地马拉', 'Dominican Republic': '多米尼加',
+  Cuba: '古巴', Jamaica: '牙买加', Bahamas: '巴哈马', Qatar: '卡塔尔',
+  Kuwait: '科威特', Oman: '阿曼', Bahrain: '巴林', Jordan: '约旦', Lebanon: '黎巴嫩',
+  Pakistan: '巴基斯坦', Bangladesh: '孟加拉国', 'Sri Lanka': '斯里兰卡',
+  Nepal: '尼泊尔', Myanmar: '缅甸', Brunei: '文莱', 'North Korea': '朝鲜',
+  Kenya: '肯尼亚', Nigeria: '尼日利亚', Ghana: '加纳', Morocco: '摩洛哥',
+  Algeria: '阿尔及利亚', Tunisia: '突尼斯', Libya: '利比亚', Ethiopia: '埃塞俄比亚',
+  Angola: '安哥拉', Zambia: '赞比亚', Zimbabwe: '津巴布韦', Mozambique: '莫桑比克',
+  Madagascar: '马达加斯加', Cameroon: '喀麦隆', Senegal: '塞内加尔',
+  Uzbekistan: '乌兹别克斯坦', Turkmenistan: '土库曼斯坦', Tajikistan: '塔吉克斯坦',
+  Kyrgyzstan: '吉尔吉斯斯坦', Afghanistan: '阿富汗', Azerbaijan: '阿塞拜疆',
+  Armenia: '亚美尼亚', Belarus: '白俄罗斯', Moldova: '摩尔多瓦', Albania: '阿尔巴尼亚',
+  'North Macedonia': '北马其顿', Montenegro: '黑山', 'Bosnia and Herzegovina': '波斯尼亚和黑塞哥维那',
+  Cyprus: '塞浦路斯', Malta: '马耳他', Fiji: '斐济', Guam: '关岛',
+  'Puerto Rico': '波多黎各', Greenland: '格陵兰', Bermuda: '百慕大',
+  'Cayman Islands': '开曼群岛', Aruba: '阿鲁巴', Barbados: '巴巴多斯',
+  Belize: '伯利兹', Honduras: '洪都拉斯', 'El Salvador': '萨尔瓦多',
+  Nicaragua: '尼加拉瓜', Bhutan: '不丹', Maldives: '马尔代夫', Seychelles: '塞舌尔',
+  Mauritius: '毛里求斯', Botswana: '博茨瓦纳', Namibia: '纳米比亚', Uganda: '乌干达',
+  Tanzania: '坦桑尼亚', Rwanda: '卢旺达', Sudan: '苏丹', Somalia: '索马里',
 };
 function zhPlace(part) {
   const raw = String(part || '').trim();
   if (!raw || /[\u4e00-\u9fff]/.test(raw)) return raw;
-  const stripped = raw.replace(/\s+(Prefecture|Province|State|City|Region|County|District)$/i, '').trim();
+  const stripped = raw
+    .replace(/\s+(Prefecture|Province|State|City|Region|County|District)$/i, '')
+    .replace(/-(do|si|gu|gun|eup|myeon|to|fu|ken)$/i, '').trim();
   return placeZh[raw] || placeZh[stripped] || raw;
+}
+const regionNamesZh = (() => {
+  try { return new Intl.DisplayNames(['zh-CN'], { type: 'region' }); } catch { return null; }
+})();
+const countryZhShort = { HK: '香港', MO: '澳门', TW: '台湾', AE: '阿联酋', EU: '欧盟' };
+function zhCountry(code, name) {
+  const c = String(code || '').trim().toUpperCase();
+  if (countryZhShort[c]) return countryZhShort[c];
+  if (c && regionNamesZh) {
+    try { const n = regionNamesZh.of(c); if (n && n !== c) return n; } catch { /* ignore */ }
+  }
+  return zhPlace(name || c);
 }
 function placeName(x) {
   if (!x) return '';
   const parts = String(x.location || '').split(' · ').map((v) => v.trim()).filter(Boolean);
   if (parts.length) {
-    if (x.country) parts[0] = x.country;
+    parts[0] = zhCountry(x.country_short || x.geo_country_short, x.country || parts[0]);
     return [...new Set(parts.map(zhPlace))].join(' · ');
   }
-  return zhPlace(x.country || '');
+  return zhCountry(x.country_short || x.geo_country_short, x.country || '');
 }
 
 async function req(path, options = {}) {
@@ -694,7 +813,7 @@ function render(data) {
   state.nodes.forEach((node) => {
     if (!node.country_short) return;
     const entry = countryMap.get(node.country_short)
-      || { name: node.country || node.country_short, count: 0 };
+      || { name: zhCountry(node.country_short, node.country), count: 0 };
     entry.count += 1;
     countryMap.set(node.country_short, entry);
   });
@@ -870,7 +989,7 @@ function loadRoutingSlot(slot) {
     ? ('槽位 ' + slot + ' 当前出口：' + (placeName(entry.exit) || '') + ' ' + (entry.exit.ip || ''))
     : '槽位 ' + slot + ' 当前出口：未连接';
   const counts = state.data?.country_counts || {};
-  $('routing-country').innerHTML = Object.entries(counts).sort((a,b)=>b[1].count-a[1].count).map(([code,v]) => '<option value="' + code + '">' + v.country + ' (' + v.count + ')</option>').join('');
+  $('routing-country').innerHTML = Object.entries(counts).sort((a,b)=>b[1].count-a[1].count).map(([code,v]) => '<option value="' + code + '">' + esc(zhCountry(code, v.country)) + ' (' + v.count + ')</option>').join('');
   if (r.force_country) $('routing-country').value = r.force_country;
   renderRouting();
 }

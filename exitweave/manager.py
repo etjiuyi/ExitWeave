@@ -515,6 +515,7 @@ class ExitWeaveManager:
     def _classify(self, target: list[dict[str, Any]]) -> None:
         try:
             nodes.enrich_ip_info(target)
+            nodes.save_node_pool(self.nodes)  # 中文地点/分类落盘，重启不回英文
             with self.lock:
                 if target is self.nodes:
                     self._event("出口 IP 类型识别完成")
@@ -1250,7 +1251,7 @@ class ExitWeaveManager:
                 code = str(n.get("country_short") or "")
                 if code:
                     entry = country_counts.setdefault(
-                        code, {"country": n.get("country") or code, "count": 0})
+                        code, {"country": nodes.country_zh(code, n.get("country")) or code, "count": 0})
                     entry["count"] += 1
             slots = []
             for slot in self.slots:
