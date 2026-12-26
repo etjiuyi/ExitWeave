@@ -269,7 +269,7 @@ test('place name shows country region city from source, current follows slot, ty
   assert.ok(app.includes("California: '加利福尼亚'"));
   assert.ok(app.includes("'Los Angeles': '洛杉矶'"));
   assert.ok(app.includes("Seoul: '首尔'"));
-  assert.ok(app.includes('parts.map(zhPlace)'));
+  assert.ok(app.includes('commonPlace(zhPlace(p), country, i === 1)'));
   assert.ok(app.includes("esc(placeName(node) || '未知地区')"));
   assert.ok(app.includes('renderCurrent(state.data);'));
   assert.ok(!app.includes('个槽位已连接'));
@@ -294,4 +294,12 @@ test('residual English places and country filter are Chinese', () => {
   assert.ok(app.includes("new Intl.DisplayNames(['zh-CN'], { type: 'region' })"));
   assert.ok(app.includes('zhCountry(node.country_short, node.country)'));
   assert.ok(app.includes('zhCountry(code, v.country)'));
+});
+
+test('place name simplifies to city level with common names', () => {
+  for (const text of ['东京都: \'东京\'', '首尔特别市', '广西壮族自治区',
+    '上海直辖市', '香港特别行政区', 'function commonPlace', 'function isSubCity',
+    'placeMunicipalities']) {
+    assert.ok(app.includes(text), text);
+  }
 });

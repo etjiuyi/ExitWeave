@@ -159,6 +159,101 @@ def country_zh(code: Any = "", name: Any = "") -> str:
     return COUNTRY_TRANSLATIONS.get(name, name)
 
 
+# 地点只显示到市一级：国家·省/州·市。市以下的区/县/郡去掉，
+# 行政后缀换成人们熟悉的常用名（东京都→东京、首尔特别市→首尔、
+# 广西壮族自治区→广西、上海直辖市→上海、香港特别行政区→香港）。
+_PLACE_COMMON = {
+    "东京都": "东京", "首尔特别市": "首尔", "广西壮族自治区": "广西",
+    "上海直辖市": "上海", "香港特别行政区": "香港", "澳门特别行政区": "澳门",
+    "内蒙古自治区": "内蒙古", "新疆维吾尔自治区": "新疆",
+    "宁夏回族自治区": "宁夏", "西藏自治区": "西藏",
+    "北京直辖市": "北京", "天津直辖市": "天津", "重庆直辖市": "重庆",
+    "世宗特别自治市": "世宗", "济州特别自治道": "济州",
+    "江原特别自治道": "江原道", "全北特别自治道": "全罗北道",
+    "北海道": "北海道",
+}
+# 本身就是城市级的省/州（直辖市、特别市、都府等）：其下英文地名
+# 多为区（如东京都的 Minato、首尔的 Yeongdeungpo-gu），去掉。
+_PLACE_MUNICIPALITIES = {
+    "东京", "大阪", "京都", "首尔", "釜山", "仁川", "大邱", "大田",
+    "光州", "蔚山", "世宗", "济州", "北京", "上海", "天津", "重庆",
+    "香港", "澳门", "台北", "新北", "桃园", "台中", "台南", "高雄",
+    "tokyo", "osaka", "kyoto", "seoul", "busan", "incheon", "daegu",
+    "daejeon", "gwangju", "ulsan", "sejong", "jeju", "beijing",
+    "shanghai", "tianjin", "chongqing", "hong kong", "macau", "macao",
+    "taipei", "new taipei", "taoyuan", "taichung", "tainan", "kaohsiung",
+}
+_SUB_CITY_ZH = ("街道", "新区", "区", "县", "郡", "镇", "乡", "村")
+_SUB_CITY_EN = re.compile(
+    r"(?:-(?:gu|gun|eup|myeon|dong|ri|ku|cho|machi|son|mura)"
+    r"|\s+(?:ward|district|county|township|borough))$", re.I)
+
+
+def _common_place(part: str, country: str = "", region: bool = False) -> str:
+    """行政区名换常用名；不误伤正常市名（津市/沙市、兰州/苏州等保留）。"""
+    part = part.strip()
+    if part in _PLACE_COMMON:
+        return _PLACE_COMMON[part]
+    # 英文行政后缀（Kansas City 等正常市名不剥 City）
+    part = re.sub(r"\s+(?:Special|Metropolitan)\s+City$", "", part, flags=re.I)
+    part = re.sub(r"\s+(?:Special Administrative Region|SAR|Prefecture|Province)$",
+                  "", part, flags=re.I)
+    if not re.search(r"[\u4e00-\u9fff]", part):
+        return part
+    part = re.sub(r"(?:壮族|回族|维吾尔)?自治区$", "", part)
+    part = re.sub(r"(?:[\u4e00-\u9fff]{1,6}族)+自治州$", "", part)
+    for suffix in ("特别行政区", "特别自治市", "特别自治道", "直辖市",
+                   "特别市", "广域市", "自治市"):
+        if part.endswith(suffix) and len(part) > len(suffix):
+            part = part[:-len(suffix)]
+            break
+    if part.endswith("省") and len(part) >= 3:
+        part = part[:-1]
+    if part.endswith("地区") and len(part) > 4:
+        part = part[:-2]
+    # 日本都/府/县：东京都→东京、大阪府→大阪、神奈川县→神奈川（北海道保留）
+    if region and country in ("日本", "Japan") and len(part) >= 3 \
+            and part[-1] in "都府県县" and part != "北海道":
+        part = part[:-1]
+    if part.endswith("市") and len(part) >= 3:
+        part = part[:-1]
+    return part
+
+
+def _is_sub_city(part: str) -> bool:
+    part = part.strip()
+    if part.endswith("市"):
+        return False
+    return part.endswith(_SUB_CITY_ZH) or bool(_SUB_CITY_EN.search(part))
+
+
+def simplify_location(value: Any) -> str:
+    """地点简化为最多国家·省/州·市，市以下去掉，存量与新数据都适用。"""
+    if isinstance(value, (list, tuple)):
+        parts = [str(v).strip() for v in value]
+    else:
+        parts = [v.strip() for v in str(value or "").split(" · ")]
+    parts = [p for p in parts if p]
+    while len(parts) > 2 and _is_sub_city(parts[-1]):
+        parts.pop()
+    parts = parts[:3]
+    if not parts:
+        return ""
+    country = _common_place(parts[0])
+    normalized = [country] + [
+        _common_place(p, country=parts[0], region=(i == 1))
+        for i, p in enumerate(parts[1:], start=1)
+    ]
+    # 城市级省/州下的未译英文地名是区（如 Minato），去掉；
+    # 中文市名（八王子市→八王子、西归浦市→西归浦）保留。
+    if len(normalized) == 3 \
+            and normalized[1].lower() in _PLACE_MUNICIPALITIES \
+            and not re.search(r"[\u4e00-\u9fff]", parts[2]) \
+            and not re.search(r"(?:-shi|\sCity)$", parts[2], re.I):
+        normalized.pop()
+    return " · ".join(dict.fromkeys(p for p in normalized if p))
+
+
 
 def safe_int(value: Any, default: int = 0) -> int:
     try:
@@ -347,6 +442,8 @@ def merge_node_pool(existing: list[dict[str, Any]], found: list[dict[str, Any]],
             last_seen = now
         if now - last_seen <= ttl:
             node["country"] = country_zh(node.get("country_short"), node.get("country"))
+            if node.get("location"):
+                node["location"] = simplify_location(node["location"])
             node.setdefault("first_seen", last_seen)
             node["last_seen"] = last_seen
             pool[node["id"]] = node
@@ -375,8 +472,10 @@ def load_node_pool() -> list[dict[str, Any]]:
         now = time.time()
         pool = [n for n in data if isinstance(n, dict) and n.get("id")
                 and now - float(n.get("last_seen") or now) <= NODE_POOL_TTL]
-        for node in pool:  # 存量池国家名就地中文化，刷新/重启即生效
+        for node in pool:  # 存量池国家名就地中文化、地点简化到市，刷新/重启即生效
             node["country"] = country_zh(node.get("country_short"), node.get("country"))
+            if node.get("location"):
+                node["location"] = simplify_location(node["location"])
         return pool
     except (OSError, ValueError, TypeError):
         return []
@@ -513,9 +612,11 @@ def parse_ip_report(ip: str, data: Any, source: str) -> dict[str, Any]:
         kind, reason = "hosting", "secondary_datacenter"
     else:
         kind, reason = "unknown", "network_type_unconfirmed"
-    place = " · ".join(dict.fromkeys(x for x in (
-        location.get("country"), location.get("state") or location.get("region"), location.get("city")
-    ) if isinstance(x, str) and x))
+    place = simplify_location([
+        x for x in (location.get("country"),
+                    location.get("state") or location.get("region"),
+                    location.get("city"))
+        if isinstance(x, str) and x])
     owner = owner.strip() if isinstance(owner, str) else ""
     asn = str(asn) if isinstance(asn, (str, int)) and not isinstance(asn, bool) else ""
     score = risk.get("risk_score", risk.get("score"))
@@ -546,6 +647,7 @@ def merge_ip_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     for key in ("owner", "asn", "location", "geo_country_short", "company_type", "abuse_type"):
         merged[key] = next((r[key] for r in reports if r.get(key)), "")
+    merged["location"] = simplify_location(merged.get("location", ""))
     for key in ("is_proxy", "is_vpn", "is_tor", "is_datacenter", "is_mobile"):
         merged[key] = any(r.get(key) is True for r in reports)
     scores = [r["risk_score"] for r in reports if isinstance(r.get("risk_score"), (int, float))]
@@ -584,10 +686,10 @@ def zh_locations(ips: list[str]) -> dict[str, str]:
             if not isinstance(item, dict) or item.get("status") != "success":
                 continue
             ip = public_ip(item.get("query"))
-            place = " · ".join(dict.fromkeys(x for x in (
-                country_zh(item.get("countryCode"), item.get("country")),
-                item.get("regionName"), item.get("city"),
-            ) if isinstance(x, str) and x.strip()))
+            place = simplify_location([
+                x for x in (country_zh(item.get("countryCode"), item.get("country")),
+                            item.get("regionName"), item.get("city"))
+                if isinstance(x, str) and x.strip()])
             if ip and place:
                 result[ip] = place
     return result
@@ -670,7 +772,7 @@ def apply_ip_cache_entry(node: dict[str, Any], entry: dict[str, Any]) -> None:
                 "is_mobile", "is_hosting", "risk_score", "company_type", "abuse_type",
                 "ip_type_sources"):
         if key in entry:
-            node[key] = entry[key]
+            node[key] = simplify_location(entry[key]) if key == "location" else entry[key]
 
 
 def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:

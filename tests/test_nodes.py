@@ -230,3 +230,30 @@ class ChinesePlaceTests(unittest.TestCase):
     def test_zh_locations_failure_returns_empty(self):
         with patch.object(nodes, "provider_json", return_value=None):
             self.assertEqual(nodes.zh_locations(["8.8.8.8"]), {})
+
+
+class SimplifyLocationTests(unittest.TestCase):
+    def test_city_level_and_common_names(self):
+        cases = {
+            "日本 · 东京都 · Minato": "日本 · 东京",
+            "韩国 · 首尔特别市 · Yeongdeungpo-gu": "韩国 · 首尔",
+            "中国 · 广西壮族自治区 · 南宁市": "中国 · 广西 · 南宁",
+            "中国 · 上海直辖市 · 浦东新区": "中国 · 上海",
+            "中国 · 香港特别行政区 · 香港": "中国 · 香港",
+            "日本 · 大阪府 · 堺市": "日本 · 大阪 · 堺市",
+            "日本 · 神奈川县 · 横滨市": "日本 · 神奈川 · 横滨",
+            "日本 · 北海道 · 札幌市": "日本 · 北海道 · 札幌",
+            "韩国 · 釜山广域市 · 海云台区": "韩国 · 釜山",
+            "韩国 · 京畿道 · 城南市": "韩国 · 京畿道 · 城南",
+            "中国 · 广东省 · 深圳市": "中国 · 广东 · 深圳",
+            "中国 · 内蒙古自治区 · 呼和浩特市": "中国 · 内蒙古 · 呼和浩特",
+            "中国 · 江苏省 · 苏州市": "中国 · 江苏 · 苏州",
+            "日本 · 东京都 · 八王子市": "日本 · 东京 · 八王子",
+            "韩国 · 济州特别自治道 · 西归浦市": "韩国 · 济州 · 西归浦",
+            "中国 · 海南省 · 澄迈县": "中国 · 海南",
+            "Japan · Tokyo · Minato": "Japan · Tokyo",
+            "United States · California · Los Angeles":
+                "United States · California · Los Angeles",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(nodes.simplify_location(raw), expected, raw)

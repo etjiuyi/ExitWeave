@@ -1363,14 +1363,20 @@ class ExitWeaveManager:
     def _public_exit(exit_data: dict[str, Any] | None) -> dict[str, Any] | None:
         if not exit_data:
             return None
-        return {key: value for key, value in exit_data.items() if key not in {
+        public = {key: value for key, value in exit_data.items() if key not in {
             "username", "password", "vless_uuid", "vmess_uuid", "trojan_password", "subscription_token"}}
+        if public.get("location"):
+            public["location"] = nodes.simplify_location(public["location"])
+        return public
 
     @staticmethod
     def _public_node(node: dict[str, Any]) -> dict[str, Any]:
-        return {key: node.get(key) for key in (
+        public = {key: node.get(key) for key in (
             "id", "hostname", "ip", "country", "country_short", "ping", "speed", "score",
             "ip_type", "ip_type_reason", "ip_type_confidence", "ip_type_sources", "owner", "asn", "location",
             "risk_level", "risk_reasons", "risk_score", "is_proxy", "is_vpn", "is_tor",
             "num_vpn_sessions", "total_users", "first_seen", "last_seen",
         )}
+        if public.get("location"):
+            public["location"] = nodes.simplify_location(public["location"])
+        return public

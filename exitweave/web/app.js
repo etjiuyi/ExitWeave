@@ -268,13 +268,55 @@ const placeZh = {
   Mauritius: '毛里求斯', Botswana: '博茨瓦纳', Namibia: '纳米比亚', Uganda: '乌干达',
   Tanzania: '坦桑尼亚', Rwanda: '卢旺达', Sudan: '苏丹', Somalia: '索马里',
 };
+// 地点只显示到市一级：国家·省/州·市，市以下区/县/郡去掉，
+// 行政后缀换常用名（东京都→东京、首尔特别市→首尔、广西壮族自治区→广西、
+// 上海直辖市→上海、香港特别行政区→香港），不误伤津市/兰州/苏州等正常市名。
+const placeCommon = {
+  东京都: '东京', 首尔特别市: '首尔', 广西壮族自治区: '广西', 上海直辖市: '上海',
+  香港特别行政区: '香港', 澳门特别行政区: '澳门', 内蒙古自治区: '内蒙古',
+  新疆维吾尔自治区: '新疆', 宁夏回族自治区: '宁夏', 西藏自治区: '西藏',
+  北京直辖市: '北京', 天津直辖市: '天津', 重庆直辖市: '重庆',
+  世宗特别自治市: '世宗', 济州特别自治道: '济州',
+  江原特别自治道: '江原道', 全北特别自治道: '全罗北道', 北海道: '北海道',
+};
+const placeMunicipalities = new Set([
+  '东京', '大阪', '京都', '首尔', '釜山', '仁川', '大邱', '大田', '光州',
+  '蔚山', '世宗', '济州', '北京', '上海', '天津', '重庆', '香港', '澳门',
+  '台北', '新北', '桃园', '台中', '台南', '高雄',
+]);
+function commonPlace(part, country = '', region = false) {
+  let p = String(part || '').trim();
+  if (placeCommon[p]) return placeCommon[p];
+  p = p.replace(/\s+(Special|Metropolitan)\s+City$/i, '')
+    .replace(/\s+(Special Administrative Region|SAR|Prefecture|Province)$/i, '');
+  if (!/[\u4e00-\u9fff]/.test(p)) return p;
+  p = p.replace(/(壮族|回族|维吾尔)?自治区$/, '')
+    .replace(/([\u4e00-\u9fff]{1,6}族)+自治州$/, '');
+  for (const suffix of ['特别行政区', '特别自治市', '特别自治道', '直辖市',
+    '特别市', '广域市', '自治市']) {
+    if (p.endsWith(suffix) && p.length > suffix.length) { p = p.slice(0, -suffix.length); break; }
+  }
+  if (p.endsWith('省') && p.length >= 3) p = p.slice(0, -1);
+  if (p.endsWith('地区') && p.length > 4) p = p.slice(0, -2);
+  if (region && country === '日本' && p.length >= 3
+    && '都府県县'.includes(p.at(-1)) && p !== '北海道') p = p.slice(0, -1);
+  if (p.endsWith('市') && p.length >= 3) p = p.slice(0, -1);
+  return p;
+}
+function isSubCity(part) {
+  const p = String(part || '').trim();
+  if (p.endsWith('市')) return false;
+  return /(街道|新区|区|县|郡|镇|乡|村)$/.test(p)
+    || /(-(gu|gun|eup|myeon|dong|ri|ku|cho|machi|son|mura)|\s(Ward|District|County|Township|Borough))$/i.test(p);
+}
 function zhPlace(part) {
   const raw = String(part || '').trim();
-  if (!raw || /[\u4e00-\u9fff]/.test(raw)) return raw;
+  if (!raw) return raw;
+  if (/[\u4e00-\u9fff]/.test(raw)) return commonPlace(raw);
   const stripped = raw
-    .replace(/\s+(Prefecture|Province|State|City|Region|County|District)$/i, '')
+    .replace(/\s+(Prefecture|Province|State|Region|County|District)$/i, '')
     .replace(/-(do|si|gu|gun|eup|myeon|to|fu|ken)$/i, '').trim();
-  return placeZh[raw] || placeZh[stripped] || raw;
+  return commonPlace(placeZh[raw] || placeZh[stripped] || commonPlace(raw));
 }
 const regionNamesZh = (() => {
   try { return new Intl.DisplayNames(['zh-CN'], { type: 'region' }); } catch { return null; }
@@ -290,12 +332,21 @@ function zhCountry(code, name) {
 }
 function placeName(x) {
   if (!x) return '';
-  const parts = String(x.location || '').split(' · ').map((v) => v.trim()).filter(Boolean);
+  let parts = String(x.location || '').split(' · ').map((v) => v.trim()).filter(Boolean);
   if (parts.length) {
     parts[0] = zhCountry(x.country_short || x.geo_country_short, x.country || parts[0]);
-    return [...new Set(parts.map(zhPlace))].join(' · ');
+    while (parts.length > 2 && isSubCity(parts.at(-1))) parts.pop();
+    parts = parts.slice(0, 3);
+    const country = commonPlace(parts[0]);
+    const normalized = parts.map((p, i) => commonPlace(zhPlace(p), country, i === 1));
+    normalized[0] = country;
+    // 城市级省/州下的未译英文地名是区（如东京的 Minato），去掉；
+    // 中文市名（八王子、西归浦）保留。
+    if (normalized.length === 3 && placeMunicipalities.has(normalized[1])
+      && !/[\u4e00-\u9fff]/.test(normalized[2])) normalized.pop();
+    return [...new Set(normalized.filter(Boolean))].join(' · ');
   }
-  return zhCountry(x.country_short || x.geo_country_short, x.country || '');
+  return commonPlace(zhCountry(x.country_short || x.geo_country_short, x.country || ''));
 }
 
 async function req(path, options = {}) {
