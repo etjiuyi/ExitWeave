@@ -6,8 +6,10 @@ sing-box bind_interface 绑定到本槽位的 tun 设备，多条隧道可并行
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import platform
+import queue
 import shutil
 import re
 import socket
@@ -15,7 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +29,70 @@ class TunnelError(RuntimeError):
     pass
 
 
+_EXIT_IP_URLS = ("https://ping0.cc/ip/", "https://api.ipify.org",
+                  "https://ifconfig.me/ip")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _valid_ipv4(value: Any) -> str:
+    try:
+        return str(ipaddress.IPv4Address(str(value or "").strip()))
+    except ValueError:
+        return ""
+
+
+def _fetch_exit_ip(interface: str, timeout: float = 6) -> str:
+    """Race several exit-IP echo services through the tunnel; first valid
+    IPv4 wins. Parallel racing keeps a slow/blocked service (the old code
+    waited up to 10s on ping0.cc alone, after the TCP probes) from
+    dominating the test time."""
+    def fetch(url: str) -> str:
+        try:
+            result = subprocess.run(
+                ["curl", "-fsS", "--max-time", str(timeout),
+                 "--interface", interface, url],
+                capture_output=True, text=True, timeout=timeout + 2)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        if result.returncode != 0:
+            return ""
+        match = _IPV4_RE.search(result.stdout or "")
+        return _valid_ipv4(match.group(0)) if match else ""
+
+    pool = ThreadPoolExecutor(max_workers=len(_EXIT_IP_URLS))
+    try:
+        futures = [pool.submit(fetch, url) for url in _EXIT_IP_URLS]
+        for future in as_completed(futures, timeout=timeout + 3):
+            ip = future.result()
+            if ip:
+                return ip
+    except Exception:
+        pass
+    finally:
+        # Losing curls are bounded by --max-time; don't wait for them.
+        pool.shutdown(wait=False)
+    return ""
+
+
+def _verify_egress(interface: str, expected_ip: Any = "") -> str:
+    """Strict acceptance check shared by the node test and formal connect:
+    a real HTTPS request through the tunnel must return an exit IP, and
+    when the node's own IP is known it must be that IP. The old check
+    accepted 3/5 bare TCP connects with no exit-IP proof, which is how
+    nodes that could not really carry traffic showed as 可用."""
+    exit_ip = _fetch_exit_ip(interface)
+    if not exit_ip:
+        raise TunnelError("隧道已建立，但出口 IP 验证失败（出站 HTTPS 不通）")
+    expected = _valid_ipv4(expected_ip)
+    if expected and exit_ip != expected:
+        raise TunnelError(f"出口 IP {exit_ip} 与节点 IP {expected} 不一致")
+    return exit_ip
+
+
 def _check_egress(interface: str) -> None:
-    """Require a TCP connection through the VPN before accepting the tunnel."""
+    """Watchdog liveness check (lenient on purpose: an exit-IP service
+    outage must not kill a working tunnel). Exit-IP and TCP probes run
+    in parallel instead of sequentially."""
     # Anycast DNS IPs can stay reachable while general traffic times out,
     # so also probe ordinary web endpoints by resolved address.
     targets = ("1.1.1.1", "8.8.8.8", "9.9.9.9", "142.250.72.14", "93.184.215.14")
@@ -44,23 +108,14 @@ def _check_egress(interface: str) -> None:
         except OSError as exc:
             return f"{address}:443 {exc}"
 
-    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+    with ThreadPoolExecutor(max_workers=len(targets) + 1) as pool:
+        ip_future = pool.submit(_fetch_exit_ip, interface, 5)
         errors = list(pool.map(probe, targets))
+        if ip_future.result():
+            return
     tcp_ok = sum(1 for e in errors if not e)
-    # Real HTTPS through the tunnel, as a browser would see it. ping0.cc
-    # returns the exit IP as plain text.
-    ping0_ok = False
-    try:
-        result = subprocess.run(
-            ["curl", "-fsS", "--max-time", "10", "--interface", interface,
-             "https://ping0.cc/ip/"],
-            capture_output=True, text=True, timeout=12)
-        ping0_ok = result.returncode == 0 and bool(
-            re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", result.stdout))
-    except (OSError, subprocess.TimeoutExpired):
-        ping0_ok = False
-    if not ping0_ok and tcp_ok < 3:
-        raise TunnelError("OpenVPN 握手完成，但隧道出站探测失败：ping0.cc 不通 | "
+    if tcp_ok < 3:
+        raise TunnelError("OpenVPN 握手完成，但隧道出站探测失败：出口 IP 服务不通 | "
                           + " | ".join(e for e in errors if e))
 
 
@@ -82,6 +137,59 @@ def _prepare_config(config_text: str) -> str:
     kept.append('pull-filter ignore "inactive"')
     kept.append('verb 3')
     return '\n'.join(kept) + '\n'
+
+
+def _build_tunnel_config(config_text: str, interface: str) -> str:
+    """The one config builder for both the node test and formal connect,
+    so a node that passes the test faces identical tunnel parameters
+    when connecting. (The probe previously used pull-filter route
+    ignores instead of route-nopull, a different path from connect.)"""
+    text = "\n".join(
+        line for line in _prepare_config(config_text).splitlines()
+        if not line.strip().lower().startswith(("dev ", "dev-node")))
+    return text + f"\ndev {interface}\nroute-nopull\nconnect-timeout 10\n"
+
+
+# Throwaway probe devices. A pool (instead of the single shared tun99)
+# lets a manual test run while standby probing is in flight and lets
+# standby candidates probe in parallel; previously a manual test during
+# standby probing was silently dropped and looked like it hung.
+_PROBE_DEVICES: queue.Queue[str] = queue.Queue()
+for _i in range(90, 100):
+    _PROBE_DEVICES.put(f"tun{_i}")
+
+# Log markers that mean the node will not become usable; fail at once
+# instead of waiting out the whole probe timeout.
+_PROBE_FAIL_MARKERS = (
+    ("AUTH_FAILED", "认证失败 AUTH_FAILED"),
+    ("VERIFY ERROR", "证书验证失败"),
+    ("TLS handshake failed", "TLS 握手失败"),
+    ("Cannot resolve host address", "节点域名解析失败"),
+    ("Connection refused", "连接被拒绝"),
+    ("process restarting", "隧道建立后立即重启"),
+    ("Restart pause", "隧道建立后立即重启"),
+    ("Exiting due to fatal error", "OpenVPN 致命错误"),
+    ("Cannot open TUN/TAP dev", "本机 TUN 设备不可用"),
+)
+_RESTART_MARKERS = ("AUTH_FAILED", "process restarting", "Restart pause",
+                    "Closing TUN/TAP interface", "Inactivity timeout",
+                    "SIGUSR1")
+
+
+def _remote_endpoint(config_text: str) -> tuple[str, int, str]:
+    host, port, proto = "", 0, "udp"
+    for line in config_text.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        if parts[0] == "remote" and len(parts) >= 3 and not host:
+            host = parts[1]
+            port = int(parts[2]) if parts[2].isdigit() else 0
+            if len(parts) >= 4:
+                proto = parts[3].lower()
+        elif parts[0] == "proto" and len(parts) >= 2:
+            proto = parts[1].lower()
+    return host, port, proto
 
 
 class TunnelManager:
@@ -120,26 +228,39 @@ class TunnelManager:
                 "log": self._log[-20:],
             }
 
-    def probe_node(self, node: dict[str, Any], timeout: float = 40) -> dict[str, Any]:
-        """Real tunnel test on a throwaway tun device (route-nopull).
+    def probe_node(self, node: dict[str, Any], timeout: float = 30) -> dict[str, Any]:
+        """Real tunnel test on a throwaway tun device, same config and
+        strict exit-IP verification as formal connect.
 
-        A TLS-only handshake is not enough: nodes can pass VERIFY OK and
-        still never complete initialization or forward traffic.
-        """
+        可用 means all of: handshake completed, HTTPS through the tunnel
+        returned the node's own exit IP, and the tunnel was still alive
+        (no AUTH_FAILED/restart in the log) after a short stability hold.
+        Fast failure: TCP remotes are pre-checked, fatal log markers and
+        12s without handshake progress end the test early instead of
+        waiting out the full timeout (previously up to ~55s with the
+        sequential egress check)."""
         if not node.get("config"):
             return {"ok": False, "message": "节点缺少 OpenVPN 配置"}
+        config_text = str(node["config"])
+        host, port, proto = _remote_endpoint(config_text)
+        if proto.startswith("tcp") and host and port:
+            try:
+                with socket.create_connection((host, port), timeout=3):
+                    pass
+            except OSError as exc:
+                return {"ok": False,
+                        "message": f"远程端口不可达 {host}:{port}（{exc}）"}
+        try:
+            device = _PROBE_DEVICES.get(timeout=timeout)
+        except queue.Empty:
+            return {"ok": False, "message": "测试通道忙，请稍后再试"}
         fd, path = tempfile.mkstemp(prefix="exitweave-probe-", suffix=".ovpn",
                                      dir=config.DATA_DIR)
         process = None
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                config_text = "\n".join(
-                    line for line in _prepare_config(str(node["config"])).splitlines()
-                    if not line.strip().lower().startswith(("dev ", "dev-node")))
-                stream.write(config_text)
-                stream.write("\ndev tun99\npull-filter ignore \"redirect-gateway\"\npull-filter ignore \"route \"\n"
-                             "connect-timeout 15\nverb 3\n")
+                stream.write(_build_tunnel_config(config_text, device))
             log_path = path + ".log"
             process = subprocess.Popen(
                 [config.OPENVPN_BIN, "--config", path, "--auth-nocache",
@@ -147,29 +268,49 @@ class TunnelManager:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL, start_new_session=True)
             deadline = time.monotonic() + timeout
+            last_progress = time.monotonic()
+            last_len = 0
             text = ""
             while time.monotonic() < deadline:
                 try:
                     text = Path(log_path).read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     text = ""
-                if "AUTH_FAILED" in text:
-                    return {"ok": False, "message": "认证失败 AUTH_FAILED"}
+                if len(text) != last_len:
+                    last_len = len(text)
+                    last_progress = time.monotonic()
+                for marker, message in _PROBE_FAIL_MARKERS:
+                    if marker in text:
+                        return {"ok": False, "message": message}
                 if "Initialization Sequence Completed" in text:
                     try:
-                        _check_egress("tun99")
-                    except TunnelError:
-                        return {"ok": False, "message": "隧道已建立但出站不通"}
-                    return {"ok": True, "message": "隧道与出站均正常，可连接"}
+                        exit_ip = _verify_egress(device, node.get("ip"))
+                    except TunnelError as exc:
+                        return {"ok": False, "message": str(exc)}
+                    # Stability hold: nodes that die seconds after
+                    # connecting used to pass the instant check.
+                    time.sleep(2)
+                    try:
+                        text = Path(log_path).read_text(
+                            encoding="utf-8", errors="replace")
+                    except OSError:
+                        pass
+                    after = text.split("Initialization Sequence Completed", 1)[-1]
+                    if process.poll() is not None or any(
+                            m in after for m in _RESTART_MARKERS):
+                        return {"ok": False,
+                                "message": "隧道建立后立即断开，不可用"}
+                    return {"ok": True, "exit_ip": exit_ip,
+                            "message": f"隧道与出口 IP {exit_ip} 验证正常，可连接"}
                 if process.poll() is not None:
                     break
-                time.sleep(0.5)
-            try:
-                text = Path(log_path).read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                pass
-            if "AUTH_FAILED" in text:
-                return {"ok": False, "message": "认证失败 AUTH_FAILED"}
+                if time.monotonic() - last_progress > 12:
+                    return {"ok": False,
+                            "message": "握手 12 秒无进展，节点不可用"}
+                time.sleep(0.1)
+            for marker, message in _PROBE_FAIL_MARKERS:
+                if marker in text:
+                    return {"ok": False, "message": message}
             tail = [line.strip() for line in text.splitlines() if line.strip()][-3:]
             detail = " | ".join(tail)[-220:] if tail else "无输出"
             return {"ok": False, "message": f"握手超时，节点不可用（{detail}）"}
@@ -177,9 +318,20 @@ class TunnelManager:
             if process is not None and process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=5)
+                    process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.kill()
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            # Only return the device to the pool once it is really gone,
+            # so the next probe cannot inherit a dying tunnel's egress.
+            for _ in range(20):
+                if not Path(f"/sys/class/net/{device}").exists():
+                    break
+                time.sleep(0.1)
+            _PROBE_DEVICES.put(device)
             Path(path).unlink(missing_ok=True)
             Path(path + ".log").unlink(missing_ok=True)
 
@@ -201,11 +353,9 @@ class TunnelManager:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 # Multi-slot: never take over the host default route. Each
                 # slot owns one tun device and proxy traffic binds to it.
-                text = "\n".join(
-                    line for line in _prepare_config(str(node["config"])).splitlines()
-                    if not line.strip().lower().startswith(("dev ", "dev-node")))
-                stream.write(text)
-                stream.write(f"\ndev {self.interface}\nroute-nopull\n")
+                # Same builder as the node test probe.
+                stream.write(_build_tunnel_config(str(node["config"]),
+                                                  self.interface))
             command = [config.OPENVPN_BIN, "--config", str(self._config_path), "--auth-nocache"]
             with self._lock:
                 self._node = node
@@ -226,7 +376,9 @@ class TunnelManager:
                 with self._lock:
                     ready = self._process is process and self._connected_at is not None
                 if ready:
-                    _check_egress(self.interface)
+                    # Same strict exit-IP verification as the node test,
+                    # so test and connect accept/reject identically.
+                    _verify_egress(self.interface, node.get("ip"))
                     with self._lock:
                         if self._process is not process or self._connected_at is None or process.poll() is not None:
                             raise TunnelError("出站探测期间 OpenVPN 已断开")

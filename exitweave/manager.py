@@ -14,6 +14,7 @@ import secrets
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import config, nodes
@@ -529,13 +530,27 @@ class ExitWeaveManager:
                     return item
         raise ValueError("找不到该节点，请先刷新节点列表")
 
+    # A test verdict is only trustworthy briefly; VPNGate nodes die
+    # without notice. Expired results revert the button to 测试 instead
+    # of showing a stale ✓ 可用 that then fails to connect.
+    _test_result_ttl = 600.0
+
+    def _record_test_result(self, node_id: str, available: bool,
+                            message: str) -> None:
+        with self.lock:
+            self._test_results[node_id] = {
+                "available": available, "message": message,
+                "at": time.time()}
+
     def test_node(self, node_id: str) -> dict[str, Any]:
-        # Async: the probe takes ~12s and long panel requests can be cut
-        # by the client's proxy path; result arrives via snapshot polling.
+        # Async: result arrives via snapshot polling. Probe devices are
+        # pooled (tun90-99), so a manual test runs even while standby
+        # probing is in flight; previously it was silently dropped then
+        # and the button spun until the standby round finished.
         node = self._find_node(node_id)
         with self.lock:
-            if self._testing_node_id or self._standby_probing:
-                return {"node_id": self._testing_node_id or node_id, "testing": True}
+            if self._testing_node_id:
+                return {"node_id": self._testing_node_id, "testing": True}
             self._testing_node_id = node_id
         def run() -> None:
             try:
@@ -543,8 +558,9 @@ class ExitWeaveManager:
                 result = {"available": probe["ok"], "message": probe["message"]}
             except Exception as exc:
                 result = {"available": False, "message": f"测试失败：{exc}"}
+            self._record_test_result(node_id, result["available"],
+                                     result["message"])
             with self.lock:
-                self._test_results[node_id] = result
                 self._testing_node_id = None
             self._event(f"测试节点 {node.get('hostname') or node_id}：{result['message']}")
         threading.Thread(target=run, daemon=True).start()
@@ -620,8 +636,8 @@ class ExitWeaveManager:
                     i for i in self._standby_by_slot.get(slot.index, [])
                     if i in by_id and self._standby_ok(by_id[i], slot)
                     and now - self._standby_at.get(i, 0) < self._standby_ttl]
-            if self._testing_node_id:
-                return
+            # Manual tests use their own pooled probe device; standby
+            # probing no longer blocks or is blocked by them.
             enabled = list(self.slots[:self.enabled_slots])
             needy = [slot for slot in enabled
                      if len(self._standby_by_slot[slot.index]) < self._standby_target]
@@ -657,36 +673,51 @@ class ExitWeaveManager:
                                  if len(self._standby_by_slot[slot.index]) < self._standby_target)
             # Few eligible candidates: test every one, keep however many pass.
             limit = len(candidates) if len(candidates) <= needed_total else 25
-            for candidate in candidates[:limit]:
-                if self._stop.is_set():
-                    break
+            queue = candidates[:limit]
+            # Probe up to 3 candidates in parallel (pooled tun devices);
+            # serial probing made standby refill and manual tests crawl.
+            while queue and not self._stop.is_set():
                 with self.lock:
                     needy_now = [slot for slot in self.slots[:self.enabled_slots]
                                  if len(self._standby_by_slot[slot.index]) < self._standby_target]
-                    if not needy_now and retest is None:
-                        break
-                try:
-                    probe = self.tunnel.probe_node(candidate)
-                    ok = bool(probe.get('ok'))
-                except Exception:
-                    ok = False
-                with self.lock:
-                    cid = str(candidate['id'])
-                    if ok:
-                        self._standby_at[cid] = time.time()
-                        self._test_results[cid] = {"available": True, "message": "预备节点，隧道与出站均正常"}
-                        for slot in self.slots[:self.enabled_slots]:
-                            ids = self._standby_by_slot[slot.index]
-                            if cid not in ids and len(ids) < self._standby_target \
-                                    and self._standby_ok(candidate, slot):
-                                ids.append(cid)
-                                self._event(f"槽位 {slot.index} 预备节点就绪：{candidate.get('hostname') or cid}（{len(ids)}/{self._standby_target}）")
-                    else:
-                        self._standby_failed_at[cid] = time.time()
-                        for ids in self._standby_by_slot.values():
-                            if cid in ids:
-                                ids.remove(cid)
-                    self._save_standby()
+                if not needy_now and retest is None:
+                    break
+                needed_now = sum(self._standby_target - len(self._standby_by_slot[slot.index])
+                                   for slot in needy_now) or 1
+                batch, queue = queue[:min(3, needed_now)], queue[min(3, needed_now):]
+                def _probe(candidate):
+                    try:
+                        return bool(self.tunnel.probe_node(candidate).get('ok'))
+                    except Exception:
+                        return False
+                if len(batch) == 1:
+                    results = [_probe(batch[0])]
+                else:
+                    with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                        results = list(pool.map(_probe, batch))
+                for candidate, ok in zip(batch, results):
+                    with self.lock:
+                        cid = str(candidate['id'])
+                        if ok:
+                            self._standby_at[cid] = time.time()
+                            self._test_results[cid] = {
+                                "available": True, "at": time.time(),
+                                "message": "预备节点，隧道与出口 IP 验证正常"}
+                            for slot in self.slots[:self.enabled_slots]:
+                                ids = self._standby_by_slot[slot.index]
+                                if cid not in ids and len(ids) < self._standby_target \
+                                        and self._standby_ok(candidate, slot):
+                                    ids.append(cid)
+                                    self._event(f"槽位 {slot.index} 预备节点就绪：{candidate.get('hostname') or cid}（{len(ids)}/{self._standby_target}）")
+                        else:
+                            self._standby_failed_at[cid] = time.time()
+                            self._test_results[cid] = {
+                                "available": False, "at": time.time(),
+                                "message": "预备探测未通过"}
+                            for ids in self._standby_by_slot.values():
+                                if cid in ids:
+                                    ids.remove(cid)
+                        self._save_standby()
                 if retest is not None:
                     break
         finally:
@@ -1043,6 +1074,8 @@ class ExitWeaveManager:
             slot.tunnel.disconnect()
             if not self._connected_slots():
                 self.protocols.stop()
+            # A failed formal connect overrides any earlier ✓ 可用.
+            self._record_test_result(node_id, False, f"连接失败：{exc}")
             self._event(f"槽位 {slot.index} 连接 {hostname} 失败：{exc}")
             raise
         with self.lock:
@@ -1081,6 +1114,7 @@ class ExitWeaveManager:
             if slot.exit:
                 slot.exit['protocol_error'] = protocol_error
             self._write_access_file()
+        self._record_test_result(node_id, True, "已连接，隧道与出口 IP 验证正常")
         self._event(f"槽位 {slot.index} 已连接 {node.get('hostname')}，SOCKS5 监听 {proxy['listen_host']}:{slot.socks_port}")
         return self._public_exit(slot.exit) or {}
 
@@ -1288,7 +1322,9 @@ class ExitWeaveManager:
                 'protocol_status': self.protocols.status(),
                 'connection_task': dict(self._connection_task),
                 'connection_tasks': [dict(t) for t in self._connection_requests.values() if t.get('running')],
-                'test_results': dict(self._test_results),
+                'test_results': {k: v for k, v in self._test_results.items()
+                                 if time.time() - float(v.get('at') or 0)
+                                 < self._test_result_ttl},
                 'testing_node_id': self._testing_node_id,
                 'standby_node_ids': self._standby_ids,
                 'standby_by_slot': {str(i): list(ids) for i, ids in self._standby_by_slot.items()},

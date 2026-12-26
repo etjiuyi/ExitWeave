@@ -1243,7 +1243,7 @@ async function testNode(nodeId) {
   renderRows();
   try {
     await post('/api/test-node', { node_id: nodeId });
-    note('正在测试节点可用性，约 12 秒出结果');
+    note('正在测试节点可用性（真实隧道+出口 IP 验证）');
   } catch (error) {
     state.testingNodeId = null;
     note('测试失败：' + error.message, true);
