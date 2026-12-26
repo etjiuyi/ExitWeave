@@ -172,6 +172,10 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
+            if path == "/api/auth":
+                if self._authorized():
+                    self._json(200, {"ok": True})
+                return
             if path == "/api/status":
                 if self._authorized():
                     self._json(200, {**manager.snapshot(), 'client_ip': self.client_address[0],

@@ -46,14 +46,22 @@ const labels = {
 const riskLabels = { low: '低风险', medium: '中风险', high: '高风险', unknown: '风险未知' };
 
 async function req(path, options = {}) {
-  const response = await fetch(path, {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs || 30000);
+  let response;
+  try {
+    response = await fetch(path, {
     ...options,
+    signal: controller.signal,
     headers: {
       'Content-Type': 'application/json',
       Authorization: 'Bearer ' + state.token,
       ...(options.headers || {}),
     },
-  });
+    });
+  } catch (error) {
+    throw Error(error.name === 'AbortError' ? '请求超时，请检查网络后重试' : '网络连接失败，请检查网络后重试');
+  } finally { clearTimeout(timer); }
   const data = await response.json().catch(() => ({}));
   if (response.status === 401) {
     sessionStorage.removeItem('exitweave-token');
@@ -252,7 +260,7 @@ function renderRows() {
     + '</span></td><td>'
     + (node.ping > 0 ? Math.round(node.ping) + ' ms' : '—') + '</td><td>'
     + ((node.speed || 0) >= 1e6 ? Math.round(node.speed / 1e6) + ' Mbps' : '—')
-    + '</td><td>' + (standbyIds.includes(node.id) ? '<button class="button secondary small standby-badge" disabled>预备</button> ' : '') + '<button class="button secondary small test-node" data-id="'
+    + '</td><td><div class="node-actions">' + (standbyIds.includes(node.id) ? '<button class="button secondary small standby-badge" disabled>预备</button>' : '<span class="standby-placeholder" aria-hidden="true"></span>') + '<button class="button secondary small test-node" data-id="'
     + esc(node.id) + '" ' + (state.testingNodeId ? 'disabled' : '')
     + '>' + (state.testingNodeId === node.id ? '测试中…'
       : state.testResults?.[node.id] === true ? '✓ 可用'
@@ -264,7 +272,7 @@ function renderRows() {
       ? '正在连接…' : activeNodeIds.has(node.id) ? '已连接' : '连接') + '</button> '
     + '<button class="button secondary small fav-node' + (favorites.includes(node.id) ? ' faved' : '') + '" data-id="' + esc(node.id) + '">' + (favorites.includes(node.id) ? '★ 收藏' : '☆ 收藏') + '</button> '
     + '<button class="button secondary small delete-node" data-id="'
-    + esc(node.id) + '">删除</button></td></tr>'
+    + esc(node.id) + '">删除</button></div></td></tr>'
   )).join('') : '<tr><td colspan="6" class="loading">没有符合条件的节点</td></tr>';
   document.querySelectorAll('.connect').forEach((button) => {
     button.onclick = () => connect(button.dataset.id);
@@ -493,6 +501,12 @@ function renderExitRow(data) {
 }
 
 function render(data) {
+  if (state.pendingSlots) {
+    data.enabled_slots = state.pendingSlots;
+    data.slots = (data.slots || []).map((s) => ({...s, enabled: s.slot <= state.pendingSlots,
+      exit: s.slot <= state.pendingSlots ? s.exit : null}));
+    if (state.selectedSlot > state.pendingSlots) state.selectedSlot = state.pendingSlots;
+  }
   state.data = data;
   if (pendingDelete.size) data.nodes = (data.nodes || []).filter((n) => !pendingDelete.has(n.id));
   if (pendingFav.size) {
@@ -678,15 +692,20 @@ async function connect(id) {
 
 $('token-form').onsubmit = async (event) => {
   event.preventDefault();
+  const button = event.target.querySelector('button');
   state.token = $('token-input').value.trim();
+  $('login-error').textContent = '';
+  button.disabled = true; button.textContent = '正在进入…';
   try {
-    const data = await req('/api/status');
+    await req('/api/auth', {timeoutMs: 10000});
     sessionStorage.setItem('exitweave-token', state.token);
     $('token-dialog').close();
     $('token-input').value = '';
-    render(data);
+    refresh();
   } catch (error) {
     $('login-error').textContent = error.message;
+  } finally {
+    button.disabled = false; button.textContent = '进入面板';
   }
 };
 
@@ -1203,7 +1222,12 @@ $('enabled-slots').onchange = async (event) => {
     renderSlots(state.data);
   }
   note('启用槽位数已设为 ' + count);
-  try { await post('/api/slots', {enabled_slots: count}); }
-  catch (error) { note('保存失败：' + error.message, true); }
-  finally { state.pendingSlots = null; refresh(); }
+  try {
+    await post('/api/slots', {enabled_slots: count});
+    if (state.pendingSlots === count) state.pendingSlots = null;
+  } catch (error) {
+    if (state.pendingSlots === count) state.pendingSlots = null;
+    note('保存失败：' + error.message, true);
+  }
+  refresh();
 };
