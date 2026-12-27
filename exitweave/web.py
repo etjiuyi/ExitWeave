@@ -18,6 +18,23 @@ from .manager import ExitWeaveManager
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
+def write_all(wfile, payload: bytes) -> None:
+    """Write every byte; a single raw socket write may be partial.
+
+    The handler socket has a timeout (non-blocking internally), so
+    wfile.write() can return after sending only part of a larger file
+    (e.g. panel artwork/CSS) and the rest was lost on close, leaving
+    blank panel sections. Loop until all bytes are handed to the socket.
+    """
+    view = memoryview(payload)
+    while view:
+        written = wfile.write(view)
+        if not written:
+            raise ConnectionResetError("connection closed while sending response")
+        view = view[written:]
+    wfile.flush()
+
+
 class ExitWeaveHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -108,7 +125,7 @@ class SubscriptionHTTPServer:
                     self.send_header('Content-Length', str(len(body)))
                     self.send_header('Cache-Control', 'no-store')
                     self.end_headers()
-                    self.wfile.write(body)
+                    write_all(self.wfile, body)
 
             server = ExitWeaveHTTPServer(('::', config.SUBSCRIPTION_PORT), Handler)
             server.daemon_threads = True
@@ -150,7 +167,7 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(payload)
+            write_all(self.wfile, payload)
 
         def _authorized(self) -> bool:
             supplied = self.headers.get("Authorization", "")
@@ -210,7 +227,7 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
-            self.wfile.write(payload)
+            write_all(self.wfile, payload)
 
         def do_POST(self) -> None:
             if not self._authorized():
