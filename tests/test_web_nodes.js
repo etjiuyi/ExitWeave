@@ -243,6 +243,9 @@ test('theme is restored before stylesheet to avoid light-mode flash', () => {
   assert.ok(!/<script>/.test(html), 'no inline script (CSP would block it)');
   const init = fs.readFileSync(path.join(__dirname, '..', 'exitweave', 'web', 'theme-init.js'), 'utf8');
   assert.ok(init.includes("localStorage.getItem('exitweave-theme')"));
+  // 首次进入（无手动记录）跟随系统设置，手动选过则记住选择
+  assert.ok(init.includes("matchMedia('(prefers-color-scheme: light)')"));
+  assert.ok(init.includes('apply(savedTheme() || systemTheme())'));
   assert.match(init, /root\.dataset\.theme = theme;/);
   // app.js 是 defer，首帧后才执行，不能再靠它恢复初始主题
   assert.ok(!app.includes("localStorage.getItem('exitweave-theme')"));
