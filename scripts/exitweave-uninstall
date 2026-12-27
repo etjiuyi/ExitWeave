@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# ExitWeave uninstall. Default keeps data, settings and certificates so a
+# reinstall picks up where you left off; --purge removes them too.
+# System packages (openvpn/sing-box/certbot) are shared and left installed.
+set -Eeuo pipefail
+
+if [[ "$EUID" -ne 0 ]]; then
+  printf '请使用 sudo exitweave-uninstall 运行。\n' >&2
+  exit 1
+fi
+
+purge=0
+yes=0
+for arg in "$@"; do
+  case "$arg" in
+    --purge) purge=1 ;;
+    --yes) yes=1 ;;
+    *) printf '未知参数：%s\n用法：sudo exitweave-uninstall [--purge] [--yes]\n' "$arg" >&2; exit 1 ;;
+  esac
+done
+
+if [[ "$yes" -ne 1 ]]; then
+  if [[ "$purge" -eq 1 ]]; then
+    printf '将停止并删除 ExitWeave 服务、程序、数据、设置（含管理令牌与凭据）。证书保留。\n'
+  else
+    printf '将停止并删除 ExitWeave 服务与命令；数据、设置和证书保留，重装可恢复。\n'
+  fi
+  read -r -p '确认卸载？[y/N] ' answer
+  [[ "$answer" == "y" || "$answer" == "Y" ]] || { printf '已取消。\n'; exit 0; }
+fi
+
+systemctl stop exitweave 2>/dev/null || true
+systemctl disable exitweave 2>/dev/null || true
+rm -f /etc/systemd/system/exitweave.service
+rm -f /etc/letsencrypt/renewal-hooks/deploy/exitweave-restart
+rm -f /usr/local/bin/exitweave-info /usr/local/bin/exitweave-backup
+systemctl daemon-reload
+
+if [[ "$purge" -eq 1 ]]; then
+  rm -rf /opt/ExitWeave /etc/exitweave
+  printf '已卸载并删除程序与数据。证书仍在 /etc/letsencrypt，如需删除请用 certbot delete。\n'
+else
+  printf '已卸载服务。保留：/opt/ExitWeave（程序与 data 数据）、/etc/exitweave（设置）、/etc/letsencrypt（证书）。\n'
+  printf '彻底删除数据：sudo rm -rf /opt/ExitWeave /etc/exitweave\n'
+fi
+# Remove self last so --purge hint above stays runnable until now.
+rm -f /usr/local/bin/exitweave-uninstall

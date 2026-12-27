@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -86,12 +87,49 @@ class ProtocolGateway:
         root = config.LETSENCRYPT_LIVE_DIR / domain
         return root / 'fullchain.pem', root / 'privkey.pem'
 
-    def certificate_ready(self, domain: str | None = None) -> bool:
+    # Warn this many days before expiry; certbot renews at ~30 days left,
+    # so still being inside this window means renewal is not happening.
+    CERT_WARN_DAYS = 21
+
+    def certificate_status(self, domain: str | None = None) -> dict:
+        """Expiry visibility: an expired/unparseable cert is NOT ready.
+
+        Previously mere file existence counted as ready, so a silently
+        failed renewal only surfaced when HTTPS/protocol access broke.
+        """
+        status = {'ready': False, 'expires_at': '', 'days_remaining': None,
+                  'expired': False, 'expiring_soon': False, 'error': ''}
         try:
             cert, key = self.certificate_paths(domain)
-            return cert.is_file() and key.is_file()
         except (ValueError, OSError):
-            return False
+            status['error'] = '证书路径无效'
+            return status
+        if not cert.is_file() or not key.is_file():
+            status['error'] = '尚未申请证书'
+            return status
+        try:
+            decoded = ssl._ssl._test_decode_cert(str(cert))
+            expires = datetime.strptime(
+                decoded['notAfter'], '%b %d %H:%M:%S %Y %Z').replace(
+                    tzinfo=timezone.utc)
+        except (OSError, ValueError, KeyError, AttributeError):
+            status['error'] = '证书文件无法解析，请重新申请证书'
+            return status
+        remaining = (expires - datetime.now(timezone.utc)).total_seconds()
+        status['expires_at'] = expires.isoformat()
+        status['days_remaining'] = int(remaining // 86400)
+        status['expired'] = remaining <= 0
+        status['expiring_soon'] = 0 < remaining <= self.CERT_WARN_DAYS * 86400
+        status['ready'] = not status['expired']
+        if status['expired']:
+            status['error'] = '证书已过期，请重新申请证书'
+        elif status['expiring_soon']:
+            status['error'] = (f"证书将在 {status['days_remaining']} 天后到期，"
+                               '自动续期可能未生效，请检查 certbot 续期')
+        return status
+
+    def certificate_ready(self, domain: str | None = None) -> bool:
+        return bool(self.certificate_status(domain)['ready'])
 
     def request_certificate(self) -> dict[str, str]:
         # One certbot at a time: concurrent runs fight over port 80 / locks.
@@ -123,7 +161,9 @@ class ProtocolGateway:
                                + (f'（{detail[0][:240]}）' if detail else '')) from exc
         if not self.certificate_ready(domain):
             raise RuntimeError('certbot 已运行，但没有找到证书文件')
-        return {'domain': domain, 'message': 'HTTPS 证书已准备好'}
+        status = self.certificate_status(domain)
+        return {'domain': domain, 'message': 'HTTPS 证书已准备好',
+                'certificate': status}
 
     def new_credentials(self) -> dict[str, str]:
         return {'vless_uuid': str(uuid.uuid4()), 'vmess_uuid': str(uuid.uuid4()),
@@ -416,8 +456,20 @@ class ProtocolGateway:
     def status(self) -> dict[str, object]:
         process = self._process
         running = process is not None and process.poll() is None
+        domain = self._domain
+        if not domain:
+            try:
+                domain = self.settings()['domain']
+            except ValueError:
+                domain = ''
+        certificate = self.certificate_status(domain) if domain else None
+        error = self._error
+        if certificate and certificate['error'] and (
+                certificate['expired'] or certificate['expiring_soon']):
+            error = certificate['error']
         return {'available': bool(running), 'domain': self._domain,
-                'error': self._error, 'log': list(self._log[-10:]),
+                'error': error, 'log': list(self._log[-10:]),
+                'certificate': certificate,
                 'restarting': bool(not running and self._desired is not None)}
 
     def links(self, host: str, socks: dict[str, str] | None = None, label: str = '',

@@ -40,6 +40,10 @@ class UpdateManager:
         self._lock = threading.RLock()
         self._latest: str | None = None
         self._checked_at = 0.0
+        # Health gate after restart: service active AND panel answering on
+        # loopback, sustained briefly, before the update counts as done.
+        self.health_timeout = 45.0
+        self.health_interval = 1.0
         self._cached: dict[str, Any] | None = None
         try:
             self.current_commit = self._git("rev-parse", "HEAD")
@@ -225,6 +229,57 @@ class UpdateManager:
         if old_unit != new_unit:
             raise UpdateError("目标版本更改了 systemd 服务配置，请在 VPS 使用安装命令更新")
 
+    def _panel_port(self) -> int:
+        try:
+            for line in Path("/etc/exitweave/exitweave.env").read_text(
+                    encoding="utf-8").splitlines():
+                if line.startswith("EXITWEAVE_UI_PORT="):
+                    return int(line.split("=", 1)[1].strip().strip("\"'"))
+        except (OSError, ValueError):
+            pass
+        return config.UI_PORT
+
+    def _panel_healthy(self) -> bool:
+        # Loopback stays usable even after HTTPS enforcement, and needs no
+        # token: the index page (or the HTTPS redirect) proves the web
+        # stack of the new code actually serves requests.
+        try:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{self._panel_port()}/",
+                headers={"User-Agent": "ExitWeave-update-health"})
+            with urllib.request.urlopen(request, timeout=3) as response:
+                return response.status in (200, 308)
+        except urllib.error.HTTPError as exc:
+            return exc.code in (308, 403)
+        except (OSError, ValueError):
+            return False
+
+    def _health_check(self) -> bool:
+        """New code must stay up and serve the panel, not just start."""
+        deadline = time.monotonic() + self.health_timeout
+        consecutive = 0
+        while time.monotonic() < deadline:
+            try:
+                self._run(["systemctl", "is-active", "--quiet", "exitweave.service"])
+                healthy = self._panel_healthy()
+            except UpdateError:
+                healthy = False
+            consecutive = consecutive + 1 if healthy else 0
+            if consecutive >= 3:
+                return True
+            time.sleep(self.health_interval)
+        return False
+
+    def _rollback(self, previous: str, target: str, reason: str) -> None:
+        """Restore the previous commit and restart; never leave a broken
+        update crash-looping with only console access to recover."""
+        self._save_status("restarting", "新版本健康检查未通过，正在自动回滚到上一版本", target)
+        self._git("-c", "core.hooksPath=/dev/null", "reset", "--hard", previous, timeout=60)
+        self._run(["systemctl", "restart", "exitweave.service"], timeout=60)
+        if self._health_check():
+            raise UpdateError(f"{reason}；已自动回滚到上一版本并恢复服务")
+        raise UpdateError(f"{reason}；已回滚到上一版本，但服务仍未恢复，请通过 VPS 控制台查看日志")
+
     def run_worker(self, target: str, previous: str) -> int:
         """仅由 VPS 独立 transient unit 调用，浏览器无法指定命令。"""
         try:
@@ -247,12 +302,24 @@ class UpdateManager:
             if self._git("rev-parse", "HEAD") != previous:
                 raise UpdateError("校验期间本地提交发生变化，已停止更新")
             self._save_status("installing", "正在快进更新项目代码", target)
-            self._git("-c", "core.hooksPath=/dev/null", "merge", "--ff-only", target, timeout=60)
-            self._save_status("restarting", "代码已更新，正在重启 ExitWeave", target)
-            self._run(["systemctl", "restart", "exitweave.service"], timeout=60)
-            time.sleep(3)
-            self._run(["systemctl", "is-active", "--quiet", "exitweave.service"])
-            self._save_status("succeeded", "更新完成，ExitWeave 服务已重启", target)
+            try:
+                self._git("-c", "core.hooksPath=/dev/null", "merge", "--ff-only", target, timeout=60)
+                self._save_status("restarting", "代码已更新，正在重启 ExitWeave 并做健康检查", target)
+                self._run(["systemctl", "restart", "exitweave.service"], timeout=60)
+                if not self._health_check():
+                    raise UpdateError("新版本启动后健康检查未通过（服务未持续运行或面板无响应）")
+            except Exception as exc:
+                # Anything failing after the merge point rolls back, so a
+                # bad update cannot strand the panel in a crash loop.
+                try:
+                    head = self._git("rev-parse", "HEAD")
+                except UpdateError:
+                    head = ""
+                if head == target:
+                    reason = str(exc) if isinstance(exc, UpdateError) else "更新后重启异常"
+                    self._rollback(previous, target, reason)
+                raise
+            self._save_status("succeeded", "更新完成，健康检查通过，ExitWeave 服务已重启", target)
             return 0
         except Exception as exc:
             message = str(exc) if isinstance(exc, UpdateError) else "更新任务异常，请查看 VPS 更新服务日志"

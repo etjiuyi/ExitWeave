@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# ExitWeave backup / restore. The archive contains secrets (admin token,
+# protocol credentials, TLS private keys): keep it private (mode 600).
+set -Eeuo pipefail
+
+if [[ "$EUID" -ne 0 ]]; then
+  printf '请使用 sudo exitweave-backup 运行。\n' >&2
+  exit 1
+fi
+
+usage() {
+  printf '用法：sudo exitweave-backup [备份文件路径]\n'
+  printf '      sudo exitweave-backup restore <备份文件路径>\n'
+}
+
+if [[ "${1:-}" == "restore" ]]; then
+  archive="${2:-}"
+  [[ -n "$archive" && -f "$archive" ]] || { usage >&2; exit 1; }
+  # Only restore paths ExitWeave owns; refuse anything else in the archive.
+  if tar -tzf "$archive" | grep -Ev '^(opt/ExitWeave/data(/.*)?|etc/exitweave(/.*)?|etc/systemd/system/exitweave\.service|etc/letsencrypt/(live|archive|renewal)(/.*)?)$' | grep -q .; then
+    printf '备份文件包含 ExitWeave 之外的路径，已拒绝恢复。\n' >&2
+    exit 1
+  fi
+  systemctl stop exitweave 2>/dev/null || true
+  tar -xzf "$archive" -C /
+  chmod 600 /etc/exitweave/exitweave.env 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl enable exitweave >/dev/null 2>&1 || true
+  systemctl restart exitweave
+  sleep 3
+  systemctl is-active --quiet exitweave || {
+    printf '恢复完成但服务未启动，请查看：journalctl -u exitweave -n 50\n' >&2
+    exit 1
+  }
+  printf '恢复完成，ExitWeave 服务已启动。\n'
+  exit 0
+fi
+
+archive="${1:-/root/exitweave-backup-$(date +%Y%m%d%H%M%S).tar.gz}"
+paths=()
+for path in opt/ExitWeave/data etc/exitweave etc/systemd/system/exitweave.service \
+            etc/letsencrypt/live etc/letsencrypt/archive etc/letsencrypt/renewal; do
+  [[ -e "/$path" ]] && paths+=("$path")
+done
+[[ ${#paths[@]} -gt 0 ]] || { printf '没有找到可备份的 ExitWeave 数据。\n' >&2; exit 1; }
+umask 077
+tar -czf "$archive" -C / "${paths[@]}"
+chmod 600 "$archive"
+printf '备份完成：%s\n' "$archive"
+printf '注意：备份包含管理令牌、协议凭据和证书私钥，请妥善保管，不要公开分享。\n'
+printf '恢复命令：sudo exitweave-backup restore %s\n' "$archive"

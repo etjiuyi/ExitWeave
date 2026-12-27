@@ -1502,8 +1502,12 @@ $('open-proxy-button').onclick = (event) => {
   $('proxy-restrict-sources').checked = !!settings.restrict_sources;
   $('protocol-domain').value = state.data?.protocol_settings?.domain || '';
   const protocolStatus = state.data?.protocol_status || {};
-  $('protocol-settings-status').textContent = protocolStatus.available
-    ? '协议服务正在运行' : protocolStatus.error || '填入域名并申请 HTTPS 证书后启用。';
+  const cert = protocolStatus.certificate || {};
+  const certText = cert.expires_at
+    ? `证书到期：${cert.expires_at.slice(0, 10)}（剩余 ${cert.days_remaining} 天）${cert.expiring_soon || cert.expired ? '，请尽快检查自动续期或重新申请' : ''}。`
+    : '';
+  $('protocol-settings-status').textContent = (protocolStatus.available
+    ? '协议服务正在运行。' : protocolStatus.error || '填入域名并申请 HTTPS 证书后启用。') + certText;
   const pageHost = window.location.hostname;
   $('proxy-public-host').value = settings.public_host
     || (pageHost === 'localhost' || pageHost === '127.0.0.1' || pageHost.includes(':') ? '' : pageHost);
