@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -46,6 +47,7 @@ class ProtocolGateway:
         self._restart_failures = 0
         self._restart_pending = False
         self._started_at = 0.0
+        self._certificate_lock = threading.Lock()
 
     @property
     def settings_path(self) -> Path:
@@ -92,6 +94,15 @@ class ProtocolGateway:
             return False
 
     def request_certificate(self) -> dict[str, str]:
+        # One certbot at a time: concurrent runs fight over port 80 / locks.
+        if not self._certificate_lock.acquire(blocking=False):
+            raise RuntimeError('证书正在申请中，请等待完成后再试')
+        try:
+            return self._request_certificate()
+        finally:
+            self._certificate_lock.release()
+
+    def _request_certificate(self) -> dict[str, str]:
         domain = self.settings()['domain']
         if not domain:
             raise ValueError('先填写域名并保存')
@@ -453,7 +464,22 @@ _PROTOCOL_PORT = {'vless': 'VLESS_PORT', 'vmess': 'VMESS_PORT', 'trojan': 'TROJA
 
 
 def _node_name(label: str, protocol: str) -> str:
-    return f"{label.strip() or 'ExitWeave'}-{_PROTOCOL_LABEL[protocol]}"
+    # Labels come from node metadata: strip control chars (incl. CR/LF, which
+    # would inject whole config sections into line-based formats like Surge).
+    clean = re.sub(r'[\x00-\x1f\x7f]+', ' ', str(label or ''))
+    clean = re.sub(r'\s+', ' ', clean).strip(' []') or 'ExitWeave'
+    return f"{clean}-{_PROTOCOL_LABEL[protocol]}"
+
+
+def _unique_names(entries: list[dict], protocol: str) -> list[str]:
+    # Duplicate names make Clash/sing-box/Surge reject the whole import.
+    names, seen = [], {}
+    for entry in entries:
+        base = _node_name(entry['label'], protocol)
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        names.append(base if count == 1 else f'{base} {count}')
+    return names
 
 
 def _ws_path(protocol: str) -> str:
@@ -465,17 +491,15 @@ def clash_subscription(domain: str, protocol: str, entries: list[dict]) -> str:
     def q(value: object) -> str:
         return json.dumps(str(value), ensure_ascii=False)
     lines = ['proxies:']
-    names = []
-    for entry in entries:
+    names = _unique_names(entries, protocol)
+    for entry, name in zip(entries, names):
         cred, socks = entry['credentials'], entry['socks']
-        name = _node_name(entry['label'], protocol)
-        names.append(name)
         lines.append(f'  - name: {q(name)}')
         if protocol == 'socks5':
             lines += ['    type: socks5', f'    server: {q(domain)}',
                       f"    port: {int(socks['port'])}",
                       f"    username: {q(socks['username'])}",
-                      f"    password: {q(socks['password'])}", '    udp: true']
+                      f"    password: {q(socks['password'])}", '    udp: false']
             continue
         lines += [f'    type: {protocol}', f'    server: {q(domain)}',
                   f"    port: {getattr(config, _PROTOCOL_PORT[protocol])}"]
@@ -497,11 +521,10 @@ def clash_subscription(domain: str, protocol: str, entries: list[dict]) -> str:
 
 def singbox_subscription(domain: str, protocol: str, entries: list[dict]) -> str:
     """sing-box JSON profile: one protocol, one outbound per connected slot."""
-    outbounds, tags = [], []
-    for entry in entries:
+    outbounds = []
+    tags = _unique_names(entries, protocol)
+    for entry, name in zip(entries, tags):
         cred, socks = entry['credentials'], entry['socks']
-        name = _node_name(entry['label'], protocol)
-        tags.append(name)
         if protocol == 'socks5':
             outbounds.append({'type': 'socks', 'tag': name, 'server': domain,
                               'server_port': int(socks['port']), 'version': '5',
@@ -535,11 +558,16 @@ def singbox_subscription(domain: str, protocol: str, entries: list[dict]) -> str
 def surge_subscription(domain: str, protocol: str, entries: list[dict]) -> str:
     """Surge profile: one protocol, one proxy per connected slot."""
     lines = ['[General]', 'loglevel = notify', '', '[Proxy]']
-    names = []
-    for entry in entries:
+    # Surge is line/field delimited: '=' or ',' in a name would corrupt it.
+    names = [n.replace(',', ' ').replace('=', ' ') for n in _unique_names(entries, protocol)]
+    seen: dict[str, int] = {}
+    for i, n in enumerate(names):
+        count = seen.get(n, 0) + 1
+        seen[n] = count
+        if count > 1:
+            names[i] = f'{n} {count}'
+    for entry, name in zip(entries, names):
         cred, socks = entry['credentials'], entry['socks']
-        name = _node_name(entry['label'], protocol).replace(',', ' ')
-        names.append(name)
         if protocol == 'socks5':
             lines.append(f"{name} = socks5, {domain}, {int(socks['port'])}, "
                          f"{socks['username']}, {socks['password']}")

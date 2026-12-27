@@ -399,7 +399,8 @@ async function req(path, options = {}) {
   return data;
 }
 
-const post = (path, body = {}) => req(path, {
+const post = (path, body = {}, options = {}) => req(path, {
+  ...options,
   method: 'POST',
   body: JSON.stringify(body),
 });
@@ -605,14 +606,18 @@ function renderRows() {
   const pageList = list.slice((nodePage - 1) * pageSize, nodePage * pageSize);
   const pager = $('node-pager');
   if (pager) {
-    pager.innerHTML = '<button class="button secondary small" id="pager-prev" ' + (nodePage <= 1 ? 'disabled' : '') + '>上一页</button>'
+    const pagerHtml = '<button class="button secondary small" id="pager-prev" ' + (nodePage <= 1 ? 'disabled' : '') + '>上一页</button>'
       + '<span>第 ' + nodePage + ' / ' + pageCount + ' 页</span>'
       + '<button class="button secondary small" id="pager-next" ' + (nodePage >= pageCount ? 'disabled' : '') + '>下一页</button>';
-    const prev = $('pager-prev'), next = $('pager-next');
-    if (prev) prev.onclick = () => { nodePage -= 1; renderRows(); };
-    if (next) next.onclick = () => { nodePage += 1; renderRows(); };
+    if (pager.dataset?.html !== pagerHtml) {
+      pager.innerHTML = pagerHtml;
+      if (pager.dataset) pager.dataset.html = pagerHtml;
+      const prev = $('pager-prev'), next = $('pager-next');
+      if (prev) prev.onclick = () => { nodePage -= 1; renderRows(); };
+      if (next) next.onclick = () => { nodePage += 1; renderRows(); };
+    }
   }
-  $('node-rows').innerHTML = pageList.length ? pageList.map((node) => (
+  const rowsHtml = pageList.length ? pageList.map((node) => (
     '<tr' + (activeNodeIds.has(node.id) ? ' class="active-node-row"' : (standbyIds.includes(node.id) ? ' class="standby-node-row"' : '')) + '><td><b>'
     + esc(placeName(node) || '未知地区') + '</b><small>' + esc(node.hostname)
     + '</small></td><td><code>' + esc(node.ip)
@@ -640,6 +645,11 @@ function renderRows() {
     + '<button class="button secondary small delete-node" data-id="'
     + esc(node.id) + '">删除</button></div></td></tr>'
   )).join('') : '<tr><td colspan="6" class="loading">没有符合条件的节点</td></tr>';
+  // 内容未变不重建行：每秒轮询重建会替换按钮，点击落空、焦点丢失。
+  const rowsEl = $('node-rows');
+  if (rowsEl.dataset?.html === rowsHtml) return;
+  rowsEl.innerHTML = rowsHtml;
+  if (rowsEl.dataset) rowsEl.dataset.html = rowsHtml;
   document.querySelectorAll('.connect').forEach((button) => {
     button.onclick = () => connect(button.dataset.id);
   });
@@ -657,18 +667,33 @@ function renderRows() {
       if (i >= 0) favs.splice(i, 1); else favs.push(button.dataset.id);
       pendingFav.set(button.dataset.id, i < 0);
       renderRows();
-      await post('/api/favorite', {node_id: button.dataset.id});
-      await refresh();
-      pendingFav.delete(button.dataset.id);
+      try {
+        await post('/api/favorite', {node_id: button.dataset.id});
+      } catch (error) {
+        // 失败回滚乐观更新，界面与服务端保持一致。
+        const j = favs.indexOf(button.dataset.id);
+        if (i >= 0 && j < 0) favs.push(button.dataset.id);
+        if (i < 0 && j >= 0) favs.splice(j, 1);
+        note('收藏失败：' + error.message, true);
+      } finally {
+        pendingFav.delete(button.dataset.id);
+        renderRows();
+      }
+      refresh();
     };
   });
 }
 
 function renderLogs(data) {
   const events = data.events || [];
-  $('event-log').innerHTML = events.length ? events.map((event) => (
+  const logHtml = events.length ? events.map((event) => (
     '<li><time>' + esc(event.time) + '</time><span>' + esc(event.message) + '</span></li>'
   )).join('') : '<li class="log-empty">暂无事件</li>';
+  const logEl = $('event-log');
+  if (logEl.dataset?.html !== logHtml) {
+    logEl.innerHTML = logHtml;
+    if (logEl.dataset) logEl.dataset.html = logHtml;
+  }
   const lines = data.tunnel_log || [];
   $('openvpn-log').textContent = lines.length ? lines.join('\n') : '暂无 OpenVPN 输出';
   const protocol = data.protocol_status || {};
@@ -953,12 +978,16 @@ function render(data) {
   });
   const countries = [...countryMap.entries()]
     .sort((a, b) => b[1].count - a[1].count || a[1].name.localeCompare(b[1].name, 'zh-CN'));
-  select.innerHTML = '<option value="all">所有国家 (' + state.nodes.length + ')</option>'
+  const countryHtml = '<option value="all">所有国家 (' + state.nodes.length + ')</option>'
     + countries.map((country) => (
       '<option value="' + esc(country[0]) + '">' + esc(country[1].name)
       + ' (' + country[1].count + ')</option>'
     )).join('');
-  if (countries.some((country) => country[0] === previous)) select.value = previous;
+  if (select.dataset?.html !== countryHtml) {
+    select.innerHTML = countryHtml;
+    if (select.dataset) select.dataset.html = countryHtml;
+    if (countries.some((country) => country[0] === previous)) select.value = previous;
+  }
 
   const activeExit = data.exit;
   if (state.credentialData?.protocol_available
@@ -980,8 +1009,13 @@ function render(data) {
   syncActionButtons();
 }
 
-async function refresh() {
-  if (!state.token) return;
+function refresh() {
+  if (!state.token) return Promise.resolve();
+  if (state.refreshInFlight) return state.refreshInFlight;
+  state.refreshInFlight = refreshOnce().finally(() => { state.refreshInFlight = null; });
+  return state.refreshInFlight;
+}
+async function refreshOnce() {
   const seq = ++state.refreshSeq;
   try {
     const data = await req('/api/status');
@@ -1165,9 +1199,10 @@ $('routing-save').onclick = async () => {
     $('residential-toggle').checked = payload.residential_only;
     renderRows();
   }
-  try { await post('/api/routing', payload); await refresh(); }
-  catch (e) { note('保存失败：' + e.message, true); await refresh(); }
+  try { await post('/api/routing', payload); }
+  catch (e) { note('保存失败：' + e.message, true); }
   finally { pendingSlotSettings.delete(slot); }
+  await refresh();
 };
 $('add-node-button').onclick = () => $('add-node-dialog').showModal();
 $('add-node-save').onclick = addNode;
@@ -1215,10 +1250,11 @@ $('residential-toggle').onchange = async (event) => {
   nodePage = 1; renderRows();
   try {
     await post('/api/settings', { residential_only: checked, slot });
-    await refresh();
   } catch (error) {
-    note(error.message, true); await refresh();
+    note(error.message, true);
+    event.target.checked = !checked;
   } finally { pendingSlotSettings.delete(slot); }
+  await refresh();
 };
 
 ['search-input', 'type-filter', 'country-filter', 'risk-filter'].forEach((id) => {
@@ -1369,17 +1405,23 @@ async function addNode() {
 }
 
 async function deleteNode(nodeId) {
+  const removed = state.nodes.find((n) => n.id === nodeId);
   pendingDelete.add(nodeId);
   state.nodes = state.nodes.filter((n) => n.id !== nodeId);
+  if (state.data) state.data.nodes = state.nodes;
   renderRows();
   try {
     await post('/api/delete-node', { node_id: nodeId });
     note('节点已删除');
-    await refresh();
-    pendingDelete.delete(nodeId);
   } catch (error) {
+    // 失败把节点放回，pending 必须清除，否则节点永久消失。
+    if (removed && !state.nodes.some((n) => n.id === nodeId)) state.nodes.push(removed);
     note('删除失败：' + error.message, true);
+  } finally {
+    pendingDelete.delete(nodeId);
+    renderRows();
   }
+  refresh();
 }
 
 async function copyText(value, success) {
@@ -1528,7 +1570,7 @@ $('protocol-certificate-button').onclick = async () => {
   button.disabled = true;
   button.textContent = '正在申请…';
   try {
-    await post('/api/protocol/certificate');
+    await post('/api/protocol/certificate', {}, {timeoutMs: 300000});
     await refresh();
     $('protocol-settings-status').textContent = '证书已申请。连接 VPN 节点后即可使用协议和订阅。';
   } catch (error) {
@@ -1559,7 +1601,8 @@ document.addEventListener('keydown', (event) => {
 
 if (state.token) refresh();
 else login();
-setInterval(refresh, 1000);
+setInterval(() => { if (!document.hidden) refresh(); }, 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 
 function renderSlots(data) {
   const slots = (data.slots || []).filter((s) => s.enabled);

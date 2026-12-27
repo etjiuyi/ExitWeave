@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const app = fs.readFileSync(path.join(__dirname, '..', 'exitweave', 'web', 'app.js'), 'utf8');
-const names = ['readConnectionRequest', 'reconcileConnectionTask', 'connect', 'refresh'];
+const names = ['readConnectionRequest', 'reconcileConnectionTask', 'connect', 'refresh', 'refreshOnce'];
 const source = names.map((name) => {
   const match = app.match(new RegExp('(?:async )?function ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\n\\}'));
   assert.ok(match, name + ' should exist');
