@@ -5,8 +5,10 @@ from __future__ import annotations
 import gzip
 import json
 import secrets
+import select
 import socket
 import ssl
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -18,19 +20,37 @@ from .manager import ExitWeaveManager
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
-def write_all(wfile, payload: bytes) -> None:
-    """Write every byte; a single raw socket write may be partial.
+def write_all(wfile, payload: bytes, sock=None) -> None:
+    """Write every byte, retrying TLS would-block errors.
 
-    The handler socket has a timeout (non-blocking internally), so
-    wfile.write() can return after sending only part of a larger file
-    (e.g. panel artwork/CSS) and the rest was lost on close, leaving
-    blank panel sections. Loop until all bytes are handed to the socket.
+    The handler socket has a timeout (non-blocking internally): over
+    HTTPS a single send returns at most one TLS record (~16 KiB) and,
+    once the send buffer fills on a real network path, raises
+    SSLWantWriteError instead of blocking. The previous loop handled
+    partial writes but that exception aborted the response mid-file
+    (style.css arrived as 16384/32768/49152 bytes, small artwork as
+    0), leaving blank panel sections. Send in TLS-record-sized chunks
+    and wait for writability on would-block until a deadline.
     """
+    if sock is None:
+        sock = getattr(wfile, "_sock", None)
     view = memoryview(payload)
+    deadline = time.monotonic() + 120
     while view:
-        written = wfile.write(view)
+        try:
+            written = wfile.write(view[:16384])
+        except (ssl.SSLWantWriteError, BlockingIOError):
+            written = 0
+            if sock is not None:
+                select.select([], [sock], [], max(0.0, deadline - time.monotonic()))
+        except ssl.SSLWantReadError:
+            written = 0
+            if sock is not None:
+                select.select([sock], [], [], max(0.0, deadline - time.monotonic()))
         if not written:
-            raise ConnectionResetError("connection closed while sending response")
+            if time.monotonic() >= deadline:
+                raise ConnectionResetError("timed out while sending response")
+            continue
         view = view[written:]
     wfile.flush()
 
@@ -125,7 +145,7 @@ class SubscriptionHTTPServer:
                     self.send_header('Content-Length', str(len(body)))
                     self.send_header('Cache-Control', 'no-store')
                     self.end_headers()
-                    write_all(self.wfile, body)
+                    write_all(self.wfile, body, self.connection)
 
             server = ExitWeaveHTTPServer(('::', config.SUBSCRIPTION_PORT), Handler)
             server.daemon_threads = True
@@ -155,6 +175,13 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
+        def flush_headers(self) -> None:
+            # Base class does one raw write; over TLS that can raise
+            # SSLWantWriteError and kill the response before the body.
+            if hasattr(self, "_headers_buffer"):
+                write_all(self.wfile, b"".join(self._headers_buffer), self.connection)
+                self._headers_buffer = []
+
         def _json(self, status: int, body: dict[str, Any]) -> None:
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
             gzipped = 'gzip' in self.headers.get('Accept-Encoding', '')
@@ -167,7 +194,7 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            write_all(self.wfile, payload)
+            write_all(self.wfile, payload, self.connection)
 
         def _authorized(self) -> bool:
             supplied = self.headers.get("Authorization", "")
@@ -227,7 +254,7 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
-            write_all(self.wfile, payload)
+            write_all(self.wfile, payload, self.connection)
 
         def do_POST(self) -> None:
             if not self._authorized():
