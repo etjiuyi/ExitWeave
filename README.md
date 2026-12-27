@@ -39,6 +39,20 @@ ExitWeave 是一个 Linux VPS 项目。它读取 VPNGate 节点目录，尝试�
 
 SOCKS5 默认只绑定 VPS 回环地址，开启远程访问后才绑定外部接口；来源 IP 限制是可选高级设置。SOCKS5 用户名和密码在面板生成并显示，且会持久化保存（断开、重启、切换节点后不变），SOCKS5 本身不加密认证信息和代理数据，请仅在可信网络使用，不要把完整连接地址发给他人。
 
+### 忘记面板地址或管理令牌时找回
+
+登录 VPS，在终端运行：
+
+    sudo exitweave-info
+
+这个命令由一键安装脚本安装到 `/usr/local/bin/exitweave-info`，会读取 `/etc/exitweave/exitweave.env` 并显示面板地址和管理令牌；如果当前有活动出口，还会显示当前 SOCKS5 地址、用户名和密码。安装时填了面板域名时显示 `http://域名:8787/`，没填时显示 VPS 公网 IP 的面板地址。如果已经按上文第 6 步申请证书启用了 HTTPS，日常请用 `https://域名/` 访问面板（公网 HTTP 8787 只会跳转到 HTTPS）。
+
+如果提示找不到 `exitweave-info` 命令（例如很旧的安装），可直接查看配置文件找回令牌和域名：
+
+    sudo grep -E '^(EXITWEAVE_ADMIN_TOKEN|EXITWEAVE_PANEL_DOMAIN|EXITWEAVE_UI_PORT)=' /etc/exitweave/exitweave.env
+
+管理令牌相当于面板密码，不要把输出发给他人或上传到仓库。
+
 ## 域名、证书与协议说明
 
 域名与 HTTPS 的完整步骤见上文“完整部署顺序”第 1、2、4、6 步，这里只补充要点：
@@ -136,7 +150,7 @@ ExitWeave 本身不收集、不上传你的使用数据，管理令牌和协议�
 
 一键安装过程中会询问面板域名。填写已经解析到 VPS 的域名后，安装结束会显示该域名的面板地址（`http://域名:8787/`）；没有域名时直接按回车，显示 VPS 公网 IPv4 的面板地址。这个域名只用于显示地址，启用 HTTPS 还需进面板在“设置 → 远程代理”再填同一域名、保存并点“申请 HTTPS 证书”（见上文部署顺序第 6 步）；申请成功后用 `https://域名/` 访问面板。
 
-忘记面板地址或管理令牌时，在 VPS 终端运行 sudo exitweave-info。这个命令会读取 /etc/exitweave/exitweave.env。如果当前 VPN 节点已连接，它还会显示当前 SOCKS5 地址、用户名和密码；SOCKS5 凭据持久化保存，断开或重启后不变。
+忘记面板地址或管理令牌时，在 VPS 终端运行 `sudo exitweave-info` 即可找回，详见上文“忘记面板地址或管理令牌时找回”。SOCKS5 凭据持久化保存，断开或重启后不变。
 
 SOCKS5 和 sing-box 的代理出站会按槽位绑定到 tun0-tun9，并限制 SOCKS5 目标为 IPv4，以避免代理流量绕过 VPN 或从 VPS 原生 IPv6 出口泄漏。
 
