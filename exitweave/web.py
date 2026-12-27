@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import gzip
+import ipaddress
 import json
 import secrets
 import select
 import socket
 import ssl
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -65,33 +67,56 @@ class ExitWeaveHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
     ssl_context = None
-
-    def get_request(self):
-        while True:
-            sock, addr = super().get_request()
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            if self.ssl_context is None:
-                sock.settimeout(60)
-                return sock, addr
-            sock.settimeout(10)
-            try:
-                sock = self.ssl_context.wrap_socket(sock, server_side=True)
-            except Exception:
-                try:
-                    sock.close()
-                except Exception:
-                    pass
-                continue
-            sock.settimeout(60)
-            return sock, addr
+    # Set on the plain-HTTP panel server once the HTTPS panel is up:
+    # public HTTP then only redirects there (see Handler._enforce_https).
+    https_domain = ''
+    # Bound concurrent TLS handshakes so slow-loris clients cannot pile
+    # up unbounded threads; excess connections are dropped at once.
+    MAX_TLS_HANDSHAKES = 32
 
     def __init__(self, server_address, handler):
+        self._handshake_slots = threading.BoundedSemaphore(self.MAX_TLS_HANDSHAKES)
         if ':' in server_address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(server_address, handler)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        sock.settimeout(60)
+        return sock, addr
+
+    def process_request(self, request, client_address):
+        if self.ssl_context is None:
+            super().process_request(request, client_address)
+            return
+        # The handshake must not run in the accept loop: one client
+        # that connects and sends nothing would otherwise stall every
+        # new HTTPS panel/subscription connection for the full timeout,
+        # repeatable at trivial cost. Hand it to a worker instead.
+        if not self._handshake_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        thread = threading.Thread(
+            target=self._process_tls_request,
+            args=(request, client_address), daemon=True)
+        thread.start()
+
+    def _process_tls_request(self, request, client_address):
+        try:
+            request.settimeout(10)
+            try:
+                wrapped = self.ssl_context.wrap_socket(request, server_side=True)
+            except Exception:
+                self.shutdown_request(request)
+                return
+        finally:
+            self._handshake_slots.release()
+        wrapped.settimeout(60)
+        self.process_request_thread(wrapped, client_address)
 
     def server_bind(self):
         if self.address_family == socket.AF_INET6:
@@ -107,8 +132,16 @@ class SubscriptionHTTPServer:
     def __init__(self, manager: ExitWeaveManager, token: str = '') -> None:
         self.manager = manager
         self.token = token
-        self._lock = __import__('threading').RLock()
+        self._lock = threading.RLock()
         self._server: ThreadingHTTPServer | None = None
+        # Plain-HTTP panel server, wired in main(): while HTTPS is up it
+        # only redirects public clients here instead of serving the
+        # panel (and the admin token) in cleartext.
+        self.http_server: ExitWeaveHTTPServer | None = None
+
+    def _set_http_https_domain(self, domain: str) -> None:
+        if self.http_server is not None:
+            self.http_server.https_domain = domain
 
     def refresh(self) -> None:
         with self._lock:
@@ -118,6 +151,7 @@ class SubscriptionHTTPServer:
                 self._server = None
             settings = self.manager.protocols.settings()
             if not settings['domain'] or not self.manager.protocols.certificate_ready(settings['domain']):
+                self._set_http_https_domain('')
                 return
             manager = self.manager
 
@@ -165,13 +199,18 @@ class SubscriptionHTTPServer:
                 context.load_cert_chain(str(cert), str(key))
                 server.ssl_context = context
                 self._server = server
-                __import__('threading').Thread(target=server.serve_forever, daemon=True).start()
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                self._set_http_https_domain(settings['domain'])
             except Exception:
+                # HTTPS failed to come up: reopen the HTTP panel rather
+                # than locking the operator out entirely.
+                self._set_http_https_domain('')
                 server.server_close()
                 raise
 
     def close(self) -> None:
         with self._lock:
+            self._set_http_https_domain('')
             server, self._server = self._server, None
             if server:
                 server.shutdown()
@@ -195,6 +234,52 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
+
+        def send_response(self, code, message=None) -> None:
+            super().send_response(code, message)
+            if getattr(self.server, 'ssl_context', None) is not None:
+                self.send_header('Strict-Transport-Security',
+                                 'max-age=31536000; includeSubDomains')
+
+        def _enforce_https(self) -> bool:
+            """Once HTTPS is up, public HTTP must not serve the panel.
+
+            The admin token and every credential would otherwise keep
+            travelling in cleartext on each 1s poll. Static requests
+            redirect before any token is entered; API calls get a
+            machine-readable refusal the frontend turns into a
+            navigation, so an already-open HTTP tab stops polling
+            instead of leaking the token every second. Loopback stays
+            usable for SSH-tunnel emergency access.
+            """
+            domain = getattr(self.server, 'https_domain', '')
+            if (not domain or config.ALLOW_HTTP_PANEL
+                    or getattr(self.server, 'ssl_context', None) is not None):
+                return False
+            try:
+                client = ipaddress.ip_address(self.client_address[0])
+                if isinstance(client, ipaddress.IPv6Address) and client.ipv4_mapped:
+                    client = client.ipv4_mapped
+                if client.is_loopback:
+                    return False
+            except ValueError:
+                pass
+            port = ('' if config.SUBSCRIPTION_PORT == 443
+                    else f':{config.SUBSCRIPTION_PORT}')
+            origin = f'https://{domain}{port}'
+            path = urlsplit(self.path).path
+            if path.startswith('/api/'):
+                self._json(403, {'error': 'HTTPS 已启用，请改用加密地址访问面板',
+                                 'code': 'https_required',
+                                 'https_url': origin + '/'})
+            else:
+                target = origin + (self.path if self.path.startswith('/') else '/')
+                self.send_response(308)
+                self.send_header('Location', target)
+                self.send_header('Content-Length', '0')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+            return True
 
         def finish(self) -> None:
             # Graceful close: signal end-of-response, then drain
@@ -278,6 +363,8 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             return data
 
         def do_GET(self) -> None:
+            if self._enforce_https():
+                return
             path = urlsplit(self.path).path
             if path == "/api/auth":
                 if self._authorized():
@@ -329,6 +416,8 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             write_all(self.wfile, payload, self.connection)
 
         def do_POST(self) -> None:
+            if self._enforce_https():
+                return
             if not self._authorized():
                 return
             path = urlsplit(self.path).path

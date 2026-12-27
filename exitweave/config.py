@@ -20,6 +20,10 @@ UI_PORT = int(os.environ.get("EXITWEAVE_UI_PORT", "8787"))
 UI_HOST = os.environ.get("EXITWEAVE_UI_HOST", "127.0.0.1")
 ADMIN_TOKEN = os.environ.get("EXITWEAVE_ADMIN_TOKEN", "")
 PANEL_DOMAIN = os.environ.get("EXITWEAVE_PANEL_DOMAIN", "").strip().lower().rstrip(".")
+# Once HTTPS is ready the public HTTP panel only redirects to it (loopback
+# stays usable for SSH-tunnel emergency access). Set to 1 only if the HTTPS
+# path is unreachable from your network and you accept plaintext tokens.
+ALLOW_HTTP_PANEL = os.environ.get("EXITWEAVE_ALLOW_HTTP_PANEL", "0") == "1"
 
 # SOCKS5 出口端口基准（每条隧道在此基础上自动递增）
 PROXY_BASE_PORT = int(os.environ.get("EXITWEAVE_PROXY_BASE_PORT", "20000"))

@@ -19,6 +19,7 @@ def main() -> int:
     manager.subscription_server = subscription_server
     try:
         server = serve(manager, token)
+        subscription_server.http_server = server
     except OSError as exc:
         print(f"无法启动管理面板：{exc}", file=sys.stderr)
         return 1

@@ -379,6 +379,12 @@ async function req(path, options = {}) {
     throw Error(error.name === 'AbortError' ? '请求超时，请检查网络后重试' : '网络连接失败，请检查网络后重试');
   } finally { clearTimeout(timer); }
   const data = await response.json().catch(() => ({}));
+  if (data.code === 'https_required' && data.https_url) {
+    // HTTPS came up while this tab was on the HTTP panel: move to the
+    // encrypted origin instead of polling the token in cleartext.
+    location.replace(data.https_url);
+    throw Error(data.error || '请改用 HTTPS 访问面板');
+  }
   if (response.status === 401) {
     sessionStorage.removeItem('exitweave-token');
     state.token = '';
