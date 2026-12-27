@@ -681,9 +681,31 @@ class ExitWeaveManager:
     # of showing a stale ✓ 可用 that then fails to connect.
     _test_result_ttl = 600.0
 
+    def _prune_caches(self) -> None:
+        """Bound long-lived dicts so months of uptime cannot grow them.
+
+        Test verdicts expire after their TTL anyway; standby failure
+        marks only matter for the 300s cooldown; standby timestamps
+        only for nodes still on standby. Caller holds self.lock.
+        """
+        now = time.time()
+        self._test_results = {
+            k: v for k, v in self._test_results.items()
+            if now - float(v.get('at') or 0) < self._test_result_ttl}
+        if len(self._test_results) > 512:
+            for key in list(self._test_results)[:-512]:
+                del self._test_results[key]
+        self._standby_failed_at = {
+            k: v for k, v in self._standby_failed_at.items()
+            if now - v < 3600}
+        standby_ids = set(self._standby_ids)
+        self._standby_at = {k: v for k, v in self._standby_at.items()
+                            if k in standby_ids}
+
     def _record_test_result(self, node_id: str, available: bool,
                             message: str) -> None:
         with self.lock:
+            self._prune_caches()
             self._test_results[node_id] = {
                 "available": available, "message": message,
                 "at": time.time()}
@@ -1590,6 +1612,7 @@ class ExitWeaveManager:
 
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
+            self._prune_caches()
             supported, reason = self.tunnel.supported()
             visible_all = list(self.nodes)  # frontend filters per selected slot
             country_counts: dict[str, dict[str, Any]] = {}

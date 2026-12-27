@@ -811,6 +811,12 @@ def asn_category(value: Any) -> str:
     with _cache_lock:
         # 负缓存 1 小时：查不到的 ASN 不要每轮刷新都重拉 GitHub
         _asn_cache[number] = (category, time.monotonic() + (config.ASN_CACHE_TTL if valid else FAILED_RETRY_TTL))
+        if len(_asn_cache) > 2048:  # bound growth over long uptime
+            now = time.monotonic()
+            for key in [k for k, (_, exp) in _asn_cache.items() if exp <= now]:
+                del _asn_cache[key]
+            while len(_asn_cache) > 2048:
+                del _asn_cache[next(iter(_asn_cache))]
     return category
 
 

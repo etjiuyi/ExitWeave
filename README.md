@@ -98,6 +98,10 @@ SOCKS5 默认只绑定 VPS 回环地址，开启远程访问后才绑定外部�
 | VPNGATE_DATA_DIR | vpngate_data | 可选 CSV 快照目录 |
 | EXITWEAVE_OPENVPN_BIN | openvpn | OpenVPN 可执行文件 |
 
+## 隐私说明
+
+ExitWeave 本身不收集、不上传你的使用数据，管理令牌和协议凭据只保存在你的 VPS 上。但为了判断节点 IP 类型和地点，程序会把**节点出口 IP**（不是你的 IP）发送给第三方查询服务：ipquery.io、ipapi.is（IP 类型与风险）和 ip-api.com（中文地点，免费接口为明文 HTTP）；ASN 类别从 GitHub 的 ipverse/as-ip-blocks 数据集查询。节点列表来自公开节点源。连接节点后，你的代理流量经该节点出口，节点运营者能看到连接的目标地址（与使用任何公开 VPN 节点相同），请勿经它传输未加密的敏感内容。DNS 查询经出口隧道发往公共解析器（默认 1.1.1.1 / 8.8.8.8，可用 `EXITWEAVE_DNS_SERVERS` 修改），不走 VPS 本地网络。
+
 ## 重要网络安全提示
 
 隧道使用 route-nopull，不接管 VPS 主机默认路由；代理流量按槽位绑定 tun 设备出站。每次点击连接前，ExitWeave 会重新读取当前 IPv4 出口网卡、地址、网段和网关，并建立源地址策略路由，让使用该 IPv4 地址的 VPS 管理流量继续走原网络。路由验证失败时会取消 VPN 连接。它适用于常见的单 IPv4 出口 Ubuntu/Debian VPS，可以适应网卡名、私网地址、网段或网关变化，不要求手工把这些值写入项目配置。

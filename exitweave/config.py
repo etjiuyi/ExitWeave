@@ -116,3 +116,37 @@ def slot_interface(slot: int) -> str:
 def slot_socks_port(slot: int) -> int:
     """Slot 1 keeps 20000; slots 2-10 use 21002-21010."""
     return PROXY_BASE_PORT if slot == 1 else 21000 + slot
+
+
+def validate_ports() -> None:
+    """Fail fast on out-of-range or colliding port configuration.
+
+    A typo'd env var otherwise surfaces much later as a bind error in
+    one subsystem (or worse, two services fighting over one port).
+    """
+    named = {
+        'EXITWEAVE_UI_PORT': UI_PORT,
+        'EXITWEAVE_PROXY_BASE_PORT': PROXY_BASE_PORT,
+        'EXITWEAVE_VLESS_PORT': VLESS_PORT,
+        'EXITWEAVE_VMESS_PORT': VMESS_PORT,
+        'EXITWEAVE_TROJAN_PORT': TROJAN_PORT,
+        'EXITWEAVE_SUBSCRIPTION_PORT': SUBSCRIPTION_PORT,
+    }
+    for slot in range(2, MAX_SLOTS + 1):
+        named[f'SOCKS5 slot {slot}'] = slot_socks_port(slot)
+    for name, port in named.items():
+        if not 1 <= port <= 65535:
+            raise ValueError(f'{name}={port} 不是有效端口（1-65535）')
+    seen: dict[int, str] = {}
+    for name, port in named.items():
+        if port in seen:
+            raise ValueError(
+                f'端口冲突：{name} 与 {seen[port]} 都使用 {port}')
+        seen[port] = name
+    if PROXY_PORT_MAX < PROXY_BASE_PORT:
+        raise ValueError('EXITWEAVE_PROXY_PORT_MAX 不能小于 EXITWEAVE_PROXY_BASE_PORT')
+    if FETCH_INTERVAL <= 0:
+        raise ValueError('EXITWEAVE_FETCH_INTERVAL 必须为正数')
+
+
+validate_ports()

@@ -8,10 +8,17 @@
     root.style.backgroundColor = theme === 'light' ? '#f6f0e2' : '#060b18';
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.content = theme === 'light' ? '#f6f0e2' : '#101820';
+    const btn = document.getElementById('theme-toggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(theme === 'light'));
+      btn.setAttribute('aria-label',
+        theme === 'light' ? '切换深浅色（当前浅色）' : '切换深浅色（当前深色）');
+    }
   };
   document.addEventListener('DOMContentLoaded', () => {
     const btn = document.getElementById('theme-toggle');
     if (!btn) return;
+    applyTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
     btn.addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
       applyTheme(next);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import ipaddress
 import json
 import secrets
@@ -250,6 +251,17 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             if getattr(self.server, 'ssl_context', None) is not None:
                 self.send_header('Strict-Transport-Security',
                                  'max-age=31536000; includeSubDomains')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('X-Frame-Options', 'DENY')
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('Permissions-Policy',
+                             'camera=(), microphone=(), geolocation=(), payment=()')
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+            self.send_header('Content-Security-Policy',
+                             "default-src 'self'; connect-src 'self'; "
+                             "img-src 'self' data:; style-src 'self'; "
+                             "script-src 'self'; base-uri 'none'; "
+                             "frame-ancestors 'none'; form-action 'self'")
 
         def _enforce_https(self) -> bool:
             """Once HTTPS is up, public HTTP must not serve the panel.
@@ -418,6 +430,26 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
                 self.send_error(503, "Web 文件尚未准备好")
                 return
             mime = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml"}.get(filename.suffix, "application/octet-stream")
+            # Cache policy: HTML always revalidates (it carries the
+            # ?v= cache-bust for JS/CSS); versioned JS/CSS is immutable
+            # for a year; unversioned artwork caches a week. ETag/304
+            # covers everything else, so a refresh no longer re-downloads
+            # ~650 KiB of artwork and code every time.
+            versioned = 'v=' in urlsplit(self.path).query
+            if filename.suffix == '.html':
+                cache_control = 'no-cache'
+            elif versioned:
+                cache_control = 'public, max-age=31536000, immutable'
+            else:
+                cache_control = 'public, max-age=604800'
+            etag = '"' + hashlib.sha256(payload).hexdigest()[:32] + '"'
+            if self.headers.get('If-None-Match', '').strip() in (etag, 'W/' + etag):
+                self.send_response(304)
+                self.send_header('ETag', etag)
+                self.send_header('Cache-Control', cache_control)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             # Text assets compress ~5x (style.css 73 KiB -> 15 KiB):
             # fewer bytes in flight on a slow path, less to lose.
             gzipped = (filename.suffix in {".html", ".js", ".css", ".svg"}
@@ -427,12 +459,11 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             self.send_response(200)
             if gzipped:
                 self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
             self.end_headers()
             write_all(self.wfile, payload, self.connection)
 
