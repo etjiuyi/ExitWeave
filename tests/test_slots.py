@@ -176,14 +176,17 @@ class MultiSlotTests(unittest.TestCase):
                          ['kr1', 'kr2', 'kr3'])
         self.assertEqual(sorted(probed),
                          ['jp1', 'jp2', 'kr1', 'kr2', 'kr3', 'krbad'])
-        # same-settings slots share one probe, counted in each
+        # same-settings slots: standby nodes are exclusive per slot,
+        # never shared/counted twice (simultaneous failures need
+        # distinct standbys), so 2 JP nodes fill one slot each.
         manager.set_routing('fixed_region', 'JP', 'all', slot=2)
         manager._standby_by_slot[1] = []
         manager._standby_by_slot[2] = []
         probed.clear()
         manager._maintain_standby()
-        self.assertEqual(sorted(manager._standby_by_slot[1]), ['jp1', 'jp2'])
-        self.assertEqual(sorted(manager._standby_by_slot[2]), ['jp1', 'jp2'])
+        combined = manager._standby_by_slot[1] + manager._standby_by_slot[2]
+        self.assertEqual(sorted(combined), ['jp1', 'jp2'])
+        self.assertEqual(len(combined), len(set(combined)))
         self.assertEqual(sorted(probed), ['jp1', 'jp2'])
 
     def test_per_slot_settings_persist_and_enforce_independently(self):
@@ -277,7 +280,7 @@ class MultiSlotTests(unittest.TestCase):
             {'id': 'standby1', 'hostname': 'standby1', 'ip': '192.0.2.9',
              'country': '日本', 'config': 'c', 'ping': 1},
         ]
-        manager._standby_ids = ['standby1']
+        manager._standby_by_slot[2] = ['standby1']
         manager.connect('node1')
         manager.connect('node2')
         slot2 = manager.slots[1]

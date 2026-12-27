@@ -15,6 +15,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 
 from . import config, nodes
@@ -45,6 +46,12 @@ class _Slot:
         self.recovery_at = 0.0
         self.recovery_failures = 0
         self.protocol_generation: int | None = None
+        # Per-slot serialization: one slot connecting/recovering must
+        # not block connect/disconnect/watchdog work on other slots.
+        self.lock = threading.RLock()
+        # Intent generation: bumped by disconnect/disable/settings
+        # changes so queued tasks from before cannot revive an exit.
+        self.generation = 0
         self.settings: dict[str, Any] = ExitWeaveManager._default_slot_settings()
 
 
@@ -70,7 +77,6 @@ class ExitWeaveManager:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self._connection_lock = threading.RLock()
         self.proxy_settings = ProxySettings(config.DATA_DIR / 'proxy-settings.json')
         self.slots = [_Slot(i) for i in range(1, config.MAX_SLOTS + 1)]
         self._favorite_node_ids: list[str] = []
@@ -97,6 +103,10 @@ class ExitWeaveManager:
         self._connection_requests: dict[str, dict[str, Any]] = {}
         self._connection_queue: list[dict[str, Any]] = []
         self._connection_worker: threading.Thread | None = None
+        self._connection_workers: dict[int, threading.Thread] = {}
+        # node_id -> slot index for connected/connecting exits, so the
+        # same node can never end up serving two slots at once.
+        self._node_claims: dict[str, int] = {}
         self._restore_delay = 2.0
         self._restore_attempts = 3
         self._fallback_limit = 5
@@ -222,6 +232,50 @@ class ExitWeaveManager:
                 return candidate
         return self.slots[0]
 
+    @contextmanager
+    def _all_slot_locks(self):
+        """Global operations (proxy/domain/cert/credentials) take every
+        slot lock in index order; per-slot work takes only its own."""
+        acquired = []
+        try:
+            for slot in self.slots:
+                slot.lock.acquire()
+                acquired.append(slot)
+            yield
+        finally:
+            for slot in reversed(acquired):
+                slot.lock.release()
+
+    def _claim_node(self, node_id: str, slot: _Slot) -> None:
+        with self.lock:
+            owner = self._node_claims.get(str(node_id))
+            if owner is None:
+                owner = next((s.index for s in self.slots
+                              if s.exit and str(s.exit.get('node_id')) == str(node_id)), None)
+            if owner is None:
+                owner = next((t.get('slot') for t in self._connection_requests.values()
+                              if t.get('running') and t.get('node_id') == str(node_id)), None)
+            if owner is not None and owner != slot.index:
+                raise ValueError('该出口已在其他槽位连接或连接中')
+            self._node_claims[str(node_id)] = slot.index
+
+    def _release_node_claims(self, slot: _Slot, keep: str | None = None) -> None:
+        with self.lock:
+            for node_id, owner in list(self._node_claims.items()):
+                if owner == slot.index and node_id != keep:
+                    del self._node_claims[node_id]
+
+    def _cancel_slot_tasks(self, slot: _Slot) -> None:
+        """Invalidate queued/running connection intent for a slot."""
+        with self.lock:
+            slot.generation += 1
+            for task in self._connection_requests.values():
+                if task.get('running') and task.get('slot') == slot.index:
+                    task['cancelled'] = True
+                    if task.get('state') == 'queued':
+                        task.update(state='cancelled', running=False,
+                                    message='连接任务已取消')
+
     # --- enabled slot count (persisted) ---
     def _slots_file(self):
         return config.DATA_DIR / 'slots.json'
@@ -261,7 +315,7 @@ class ExitWeaveManager:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
             payload = {'enabled_slots': self.enabled_slots,
                        'slot_settings': {str(s.index): dict(s.settings) for s in self.slots}}
-            tmp = self._slots_file().with_suffix('.tmp')
+            tmp = self._slots_file().with_suffix(f'.{threading.get_ident()}.tmp')
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
             tmp.replace(self._slots_file())
         except OSError:
@@ -271,19 +325,21 @@ class ExitWeaveManager:
         count = int(count)
         if not 1 <= count <= config.MAX_SLOTS:
             raise ValueError(f'启用槽位数必须为 1-{config.MAX_SLOTS}')
-        with self._connection_lock:
-            # 先落目标数量再断开多余槽位：状态快照立刻确认新数量，
-            # 面板 pending 随即清除，不等慢速断开/协议重启。
-            with self.lock:
-                self.enabled_slots = count
-                self._save_slot_state()
-            for slot in self.slots[count:]:
+        # 先落目标数量再断开多余槽位：状态快照立刻确认新数量，
+        # 面板 pending 随即清除，不等慢速断开/协议重启。只锁被
+        # 禁用的槽位，不阻塞其他槽位的连接/断开。
+        with self.lock:
+            self.enabled_slots = count
+            self._save_slot_state()
+        for slot in self.slots[count:]:
+            self._cancel_slot_tasks(slot)
+            with slot.lock:
                 if slot.exit or slot.recovery_node:
                     self._disconnect_slot(slot, cancel_recovery=True)
-            self._event(f'启用槽位数已设为 {count}')
-            if self._connected_slots():
-                self._start_protocols_safely()
-            return {'enabled_slots': count, 'max_slots': config.MAX_SLOTS}
+        self._event(f'启用槽位数已设为 {count}')
+        if self._connected_slots():
+            self._start_protocols_safely()
+        return {'enabled_slots': count, 'max_slots': config.MAX_SLOTS}
 
     @property
     def _access_file(self):
@@ -322,7 +378,7 @@ class ExitWeaveManager:
             payload.update(self._slot_credentials[1])  # legacy top-level = slot 1
         try:
             self._credentials_file.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self._credentials_file.with_suffix('.tmp')
+            temporary = self._credentials_file.with_suffix(f'.{threading.get_ident()}.tmp')
             temporary.write_text(json.dumps(payload) + '\n', encoding='utf-8')
             os.chmod(temporary, 0o600)
             os.replace(temporary, self._credentials_file)
@@ -330,6 +386,10 @@ class ExitWeaveManager:
             pass
 
     def _ensure_slot_credentials(self, slot: _Slot) -> dict[str, str]:
+        with self.lock:
+            return self._ensure_slot_credentials_locked(slot)
+
+    def _ensure_slot_credentials_locked(self, slot: _Slot) -> dict[str, str]:
         if slot.exit and all(slot.exit.get(k) for k in
                              ('vless_uuid', 'vmess_uuid', 'trojan_password', 'subscription_token')):
             credentials = {k: slot.exit[k] for k in
@@ -399,7 +459,7 @@ class ExitWeaveManager:
             payload['subscription_clients'] = self._subscription_clients(
                 base, remote_enabled)
         self._access_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._access_file.with_suffix('.tmp')
+        temporary = self._access_file.with_suffix(f'.{threading.get_ident()}.tmp')
         temporary.write_text(json.dumps(payload, ensure_ascii=False) + '\n', encoding='utf-8')
         os.chmod(temporary, 0o600)
         os.replace(temporary, self._access_file)
@@ -435,14 +495,20 @@ class ExitWeaveManager:
                 self._stop.wait(5)
 
     def _check_tunnel(self) -> None:
-        # Serialize with manual connect/disconnect and configuration changes.
-        with self._connection_lock:
+        # Per-slot locks only: a slot busy connecting/recovering is
+        # skipped this round instead of stalling every other slot's
+        # watchdog probe and manual connect/disconnect.
+        if self._stop.is_set():
+            return
+        for slot in list(self.slots[:self.enabled_slots]):
             if self._stop.is_set():
                 return
-            for slot in list(self.slots[:self.enabled_slots]):
-                if self._stop.is_set():
-                    return
+            if not slot.lock.acquire(blocking=False):
+                continue
+            try:
                 self._check_slot(slot)
+            finally:
+                slot.lock.release()
 
     def _schedule_recovery(self, slot: _Slot, node: dict[str, Any]) -> None:
         slot.recovery_node = dict(node)
@@ -669,11 +735,20 @@ class ExitWeaveManager:
             self._standby_by_slot[1] = [str(i) for i in data['ids']][:self._standby_target]
         self._standby_at = {str(k): float(v) for k, v in (data.get('at') or {}).items()
                             if isinstance(v, (int, float))}
+        # A standby node belongs to exactly one slot; older files may
+        # list the same node for several slots (shared counting).
+        seen: set[str] = set()
+        for index in sorted(self._standby_by_slot):
+            unique = []
+            for node_id in self._standby_by_slot[index]:
+                if node_id not in seen:
+                    seen.add(node_id); unique.append(node_id)
+            self._standby_by_slot[index] = unique
 
     def _save_standby(self) -> None:
         try:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = self._standby_file().with_suffix('.tmp')
+            tmp = self._standby_file().with_suffix(f'.{threading.get_ident()}.tmp')
             tmp.write_text(json.dumps({
                 'by_slot': {str(i): list(ids) for i, ids in self._standby_by_slot.items()},
                 'ids': self._standby_ids, 'at': self._standby_at}), encoding='utf-8')
@@ -686,6 +761,9 @@ class ExitWeaveManager:
             return False
         if any(s.exit and str(s.exit.get('node_id')) == str(node.get('id')) for s in self.slots):
             return False
+        with self.lock:
+            if str(node.get('id')) in self._node_claims:
+                return False
         slots = [slot if isinstance(slot, _Slot) else self._slot(slot)] if slot is not None \
             else list(self.slots[:self.enabled_slots])
         return any(self._slot_allows(node, item) for item in slots)
@@ -711,11 +789,19 @@ class ExitWeaveManager:
         now = time.time()
         with self.lock:
             by_id = {str(n.get('id')): n for n in self.nodes}
+            claimed: set[str] = set()
             for slot in self.slots:
-                self._standby_by_slot[slot.index] = [
-                    i for i in self._standby_by_slot.get(slot.index, [])
-                    if i in by_id and self._standby_ok(by_id[i], slot)
-                    and now - self._standby_at.get(i, 0) < self._standby_ttl]
+                kept = []
+                for i in self._standby_by_slot.get(slot.index, []):
+                    # Exclusive per slot: the same node must not count
+                    # as standby for several slots, or simultaneous
+                    # failures find fewer real standbys than shown.
+                    if i in claimed:
+                        continue
+                    if i in by_id and self._standby_ok(by_id[i], slot) \
+                            and now - self._standby_at.get(i, 0) < self._standby_ttl:
+                        claimed.add(i); kept.append(i)
+                self._standby_by_slot[slot.index] = kept
             # Manual tests use their own pooled probe device; standby
             # probing no longer blocks or is blocked by them.
             enabled = list(self.slots[:self.enabled_slots])
@@ -735,13 +821,12 @@ class ExitWeaveManager:
                 retest = dict(by_id[oldest_id])
                 candidates = [retest]
             else:
+                taken = {i for ids in self._standby_by_slot.values() for i in ids}
                 def _needed(n):
-                    # Still needed if some needy slot allowing it lacks it;
-                    # a node already standby for one slot can fill others
-                    # (shared probe result, counted per slot).
-                    return any(self._standby_ok(n, slot)
-                               and str(n.get('id')) not in self._standby_by_slot[slot.index]
-                               for slot in needy)
+                    # Exclusive: a node already standby for one slot
+                    # cannot also fill another slot's standby count.
+                    return str(n.get('id')) not in taken and any(
+                        self._standby_ok(n, slot) for slot in needy)
                 candidates = [dict(n) for n in self.nodes
                               if _needed(n)
                               and now - self._standby_failed_at.get(str(n.get('id')), 0) > 300]
@@ -752,7 +837,7 @@ class ExitWeaveManager:
                                  for slot in self.slots[:self.enabled_slots]
                                  if len(self._standby_by_slot[slot.index]) < self._standby_target)
             # Few eligible candidates: test every one, keep however many pass.
-            limit = len(candidates) if len(candidates) <= needed_total else 25
+            limit = len(candidates) if len(candidates) <= needed_total else max(25, needed_total)
             queue = candidates[:limit]
             # Probe up to 3 candidates in parallel (pooled tun devices);
             # serial probing made standby refill and manual tests crawl.
@@ -764,7 +849,7 @@ class ExitWeaveManager:
                     break
                 needed_now = sum(self._standby_target - len(self._standby_by_slot[slot.index])
                                    for slot in needy_now) or 1
-                batch, queue = queue[:min(3, needed_now)], queue[min(3, needed_now):]
+                batch, queue = queue[:min(5, needed_now)], queue[min(5, needed_now):]
                 def _probe(candidate):
                     try:
                         return bool(self.tunnel.probe_node(candidate).get('ok'))
@@ -783,12 +868,17 @@ class ExitWeaveManager:
                             self._test_results[cid] = {
                                 "available": True, "at": time.time(),
                                 "message": "预备节点，隧道与出口 IP 验证正常"}
-                            for slot in self.slots[:self.enabled_slots]:
+                            # Assign to exactly one needy slot (the one
+                            # with fewest standbys), never shared.
+                            owners = [slot for slot in self.slots[:self.enabled_slots]
+                                      if len(self._standby_by_slot[slot.index]) < self._standby_target
+                                      and self._standby_ok(candidate, slot)
+                                      and not any(cid in ids for ids in self._standby_by_slot.values())]
+                            if owners:
+                                slot = min(owners, key=lambda item: len(self._standby_by_slot[item.index]))
                                 ids = self._standby_by_slot[slot.index]
-                                if cid not in ids and len(ids) < self._standby_target \
-                                        and self._standby_ok(candidate, slot):
-                                    ids.append(cid)
-                                    self._event(f"槽位 {slot.index} 预备节点就绪：{candidate.get('hostname') or cid}（{len(ids)}/{self._standby_target}）")
+                                ids.append(cid)
+                                self._event(f"槽位 {slot.index} 预备节点就绪：{candidate.get('hostname') or cid}（{len(ids)}/{self._standby_target}）")
                         else:
                             self._standby_failed_at[cid] = time.time()
                             self._test_results[cid] = {
@@ -912,8 +1002,11 @@ class ExitWeaveManager:
         return node
 
     def connect(self, node_id: str, slot: int | None = None) -> dict[str, Any]:
-        with self._connection_lock:
-            return self._connect(node_id, slot=self._resolve_slot(slot))
+        chosen = self._resolve_slot(slot)
+        with chosen.lock:
+            if chosen.index > self.enabled_slots:
+                raise ValueError(f'槽位 {chosen.index} 未启用，请先在面板增加启用槽位数')
+            return self._connect(node_id, slot=chosen)
 
     def queue_connection(self, node_id: str, request_id: str,
                          slot: int | None = None) -> dict[str, Any]:
@@ -931,6 +1024,13 @@ class ExitWeaveManager:
             if any(item.exit and str(item.exit.get('node_id')) == node_id
                    and (slot is None or item.index != slot) for item in self.slots):
                 raise ValueError('该出口已在其他槽位连接')
+            claim_owner = self._node_claims.get(node_id)
+            if claim_owner is not None and (slot is None or claim_owner != slot):
+                raise ValueError('该出口已在其他槽位连接或连接中')
+            if any(t.get('running') and t.get('node_id') == node_id
+                   and (slot is None or t.get('slot') != slot)
+                   for t in self._connection_requests.values()):
+                raise ValueError('该出口已在其他槽位排队连接')
             if slot is not None:
                 chosen = self._resolve_slot(slot)
                 if not self._slot_allows(node, chosen):
@@ -945,6 +1045,7 @@ class ExitWeaveManager:
                 if not self._slot_allows(node, chosen):
                     raise ValueError('当前槽位设置不允许连接该节点')
             task = {'id': request_id, 'node_id': node_id, 'slot': chosen.index,
+                    'generation': chosen.generation, 'cancelled': False,
                     'state': 'queued', 'running': True, 'restored': False,
                     'message': f'连接任务已接收（槽位 {chosen.index}）'}
             self._connection_task = task
@@ -956,21 +1057,35 @@ class ExitWeaveManager:
             return dict(task)
 
     def start_connection(self, request_id: str) -> None:
-        # Called after the HTTP response is flushed, including a lost response.
-        # Tasks run sequentially; each targets its own slot.
+        # Called after the HTTP response is flushed, including a lost
+        # response. One worker per slot: tasks for a slot run in order,
+        # but a slow connect on one slot no longer queues every other
+        # slot behind it.
         with self.lock:
-            if self._connection_worker and self._connection_worker.is_alive():
+            task = self._connection_requests.get(request_id)
+            slot_index = int(task.get('slot', 1)) if task else 1
+            worker = self._connection_workers.get(slot_index)
+            if worker and worker.is_alive():
                 return
-            self._connection_worker = threading.Thread(
-                target=self._connection_loop, daemon=True)
-            self._connection_worker.start()
+            worker = threading.Thread(target=self._connection_loop,
+                                      args=(slot_index,), daemon=True)
+            self._connection_workers[slot_index] = worker
+            self._connection_worker = worker
+            worker.start()
 
-    def _connection_loop(self) -> None:
+    def _connection_loop(self, slot_index: int = 1) -> None:
         while True:
             with self.lock:
-                task = next((t for t in self._connection_queue if t['state'] == 'queued'), None)
+                task = next((t for t in self._connection_queue
+                             if t['state'] == 'queued'
+                             and int(t.get('slot', 1)) == slot_index), None)
                 if task is None:
                     self._connection_queue = [t for t in self._connection_queue if t['running']]
+                    # Deregister under the same lock start_connection
+                    # checks, so a task queued as this worker exits is
+                    # never stranded without a worker.
+                    if self._connection_workers.get(slot_index) is threading.current_thread():
+                        del self._connection_workers[slot_index]
                     return
                 task.update(state='connecting', message='正在连接新出口，网络可能暂时中断')
                 self._connection_task = task
@@ -978,15 +1093,27 @@ class ExitWeaveManager:
 
     def _run_connection(self, task: dict[str, Any]) -> None:
         slot = self._slot(task.get('slot', 1))
-        with self._connection_lock:
+        with slot.lock:
+            def stale() -> bool:
+                return (self._stop.is_set() or task.get('cancelled')
+                        or task.get('generation') != slot.generation
+                        or slot.index > self.enabled_slots)
             with self.lock:
-                if self._stop.is_set() or not task['running']:
+                if stale() or not task['running']:
                     task.update(state='cancelled', running=False, message='连接任务已取消')
                     return
                 previous_node = slot.tunnel.active_node() if slot.exit else None
             try:
                 self._connect(task['node_id'], slot=slot)
             except Exception as exc:
+                if stale():
+                    # Disconnect/disable/settings change landed while
+                    # connecting: do not restore or revive anything.
+                    self._disconnect_slot(slot, cancel_recovery=True)
+                    with self.lock:
+                        task.update(state='cancelled', running=False,
+                                    message='连接任务已取消')
+                    return
                 message = f'槽位 {slot.index} 连接新出口失败：{exc}'
                 restored = False
                 with self.lock:
@@ -998,10 +1125,22 @@ class ExitWeaveManager:
                     self._event(task['message'])
                     restored, restore_note = self._restore_exit(slot, previous_node, task['node_id'])
                     message += restore_note
+                if stale():
+                    self._disconnect_slot(slot, cancel_recovery=True)
+                    with self.lock:
+                        task.update(state='cancelled', running=False,
+                                    message='连接任务已取消')
+                    return
                 with self.lock:
                     task.update(state='failed', running=False, restored=restored, message=message)
                 self._event(message)
             else:
+                if stale():
+                    self._disconnect_slot(slot, cancel_recovery=True)
+                    with self.lock:
+                        task.update(state='cancelled', running=False,
+                                    message='连接任务已取消')
+                    return
                 message = f'槽位 {slot.index} 出口连接完成，原协议凭据和订阅令牌保持不变'
                 if slot.exit and slot.exit.get('protocol_error'):
                     message = '隧道已连接，但协议服务尚未就绪：' + slot.exit['protocol_error']
@@ -1029,7 +1168,7 @@ class ExitWeaveManager:
     def _save_routing(self) -> None:
         try:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = self._routing_file().with_suffix('.tmp')
+            tmp = self._routing_file().with_suffix(f'.{threading.get_ident()}.tmp')
             tmp.write_text(json.dumps(self.routing, ensure_ascii=False), encoding='utf-8')  # slot1+favorites
             tmp.replace(self._routing_file())
         except Exception:
@@ -1074,7 +1213,9 @@ class ExitWeaveManager:
             self._save_slot_state()
             self._save_routing()
         self._event(f'槽位 {target.index} 路由模式已更新：{mode}')
-        with self._connection_lock:
+        # Queued tasks were validated against the old settings.
+        self._cancel_slot_tasks(target)
+        with target.lock:
             if target.exit:
                 try:
                     node = self._find_node(str(target.exit['node_id']))
@@ -1099,6 +1240,12 @@ class ExitWeaveManager:
     def _fallback_candidates(self, slot: _Slot, exclude_ids: set[str],
                              standby_only: bool = False) -> list[dict[str, Any]]:
         used = {str(s.exit.get('node_id')) for s in self.slots if s.exit}
+        with self.lock:
+            used |= {node_id for node_id, owner in self._node_claims.items()
+                     if owner != slot.index}
+            # Another slot's standby is reserved for that slot.
+            used |= {i for index, ids in self._standby_by_slot.items()
+                     if index != slot.index for i in ids}
         standby = list(self._standby_by_slot.get(slot.index, []))
         with self.lock:
             candidates = [dict(n) for n in self.nodes
@@ -1186,7 +1333,12 @@ class ExitWeaveManager:
             raise ValueError("该家宽节点风险过高，已被仅家宽筛选排除")
         if not self._routing_allows(node, slot):
             raise ValueError(f"槽位 {slot.index} 的路由模式不允许连接该节点")
-        self._disconnect_slot(slot)
+        if slot.index > self.enabled_slots:
+            raise ValueError(f'槽位 {slot.index} 未启用，请先在面板增加启用槽位数')
+        # Claim before tearing down the old exit, so a node already
+        # connected/connecting on another slot fails without damage.
+        self._claim_node(node_id, slot)
+        self._disconnect_slot(slot, keep_claim=str(node_id))
         hostname = str(node.get("hostname") or node_id)
         self._event(f"槽位 {slot.index} 正在连接 {hostname}")
         try:
@@ -1202,6 +1354,7 @@ class ExitWeaveManager:
                                  outbound_interface=slot.interface)
             socks.start()
         except Exception as exc:
+            self._release_node_claims(slot)
             slot.tunnel.disconnect()
             if not self._connected_slots():
                 self.protocols.stop()
@@ -1253,20 +1406,25 @@ class ExitWeaveManager:
         return self._public_exit(slot.exit) or {}
 
     def disconnect(self, slot: int | None = None) -> None:
-        """Disconnect one slot, or every slot when slot is None (legacy)."""
-        with self._connection_lock:
-            with self.lock:
-                for task in self._connection_requests.values():
-                    if task['running'] and (slot is None or task.get('slot') == slot):
-                        task.update(state='cancelled', running=False,
-                                    message='连接任务已取消')
-            targets = self.slots[:self.enabled_slots] if slot is None else [self._slot(slot)]
-            for target in targets:
+        """Disconnect one slot, or every slot when slot is None (legacy).
+
+        Intent is cancelled before taking the slot lock, so a queued
+        task can never revive the exit after disconnect, and a task
+        already connecting notices the generation change and tears
+        itself down. Only the target slot(s) are locked.
+        """
+        targets = self.slots[:self.enabled_slots] if slot is None else [self._slot(slot)]
+        for target in targets:
+            self._cancel_slot_tasks(target)
+        for target in targets:
+            with target.lock:
                 # Manual disconnect must not auto-reconnect.
                 self._disconnect_slot(target, cancel_recovery=True)
 
     def _disconnect_slot(self, slot: _Slot,
-                         cancel_recovery: bool = False) -> None:
+                         cancel_recovery: bool = False,
+                         keep_claim: str | None = None) -> None:
+        self._release_node_claims(slot, keep=keep_claim)
         slot.protocol_generation = None
         slot.connecting_since = None
         if cancel_recovery:
@@ -1321,7 +1479,7 @@ class ExitWeaveManager:
 
     def set_proxy_settings(self, enabled: bool, host: str, sources: str | list[str],
                            restrict_sources: bool = False) -> dict:
-        with self._connection_lock:
+        with self._all_slot_locks():
             with self.lock:
                 self.proxy_settings.save(enabled, host, sources, restrict_sources)
             self.disconnect()
@@ -1329,7 +1487,7 @@ class ExitWeaveManager:
             return self.proxy_settings.snapshot()
 
     def set_protocol_domain(self, domain: str) -> dict[str, str]:
-        with self._connection_lock:
+        with self._all_slot_locks():
             result = self.protocols.set_domain(domain)
             if self._connected_slots():
                 error = self._start_protocols_safely()
@@ -1340,7 +1498,7 @@ class ExitWeaveManager:
 
     def request_certificate(self) -> dict[str, str]:
         result = self.protocols.request_certificate()
-        with self._connection_lock:
+        with self._all_slot_locks():
             if self._connected_slots():
                 error = self._start_protocols_safely()
                 for slot in self._connected_slots():
@@ -1416,7 +1574,8 @@ class ExitWeaveManager:
 
     def set_residential_only(self, enabled: bool, slot: int | None = None) -> None:
         target = self._slot(slot)
-        with self._connection_lock:
+        self._cancel_slot_tasks(target)
+        with target.lock:
             with self.lock:
                 target.settings['residential_only'] = bool(enabled)
                 self._save_slot_state()
@@ -1554,7 +1713,7 @@ class ExitWeaveManager:
         links. Connected slots keep their tunnels; their SOCKS
         listeners and the sing-box gateway restart with the new
         credentials so old ones stop working immediately."""
-        with self._connection_lock:
+        with self._all_slot_locks():
             token = secrets.token_urlsafe(24)
             fresh: dict[int, dict[str, str]] = {}
             for slot in self.slots:
