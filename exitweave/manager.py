@@ -1279,7 +1279,8 @@ class ExitWeaveManager:
                        ('vless_uuid', 'vmess_uuid', 'trojan_password', 'subscription_token')}
             return self.protocols.start(settings['domain'], primary, specs)
         except Exception as exc:
-            self.protocols.stop()
+            # Do not stop the gateway here: a failed (re)start must leave
+            # the previously running sing-box serving existing sessions.
             return f'协议服务暂不可用：{exc}'
 
     # Legacy alias.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import ssl
 import subprocess
 import threading
+import time
 import uuid
 from urllib.parse import quote
 
@@ -24,6 +26,12 @@ class ProtocolGateway:
     optional protocol binary or certificate never disables the existing SOCKS5 exit.
     """
 
+    # Crash-restart backoff (seconds); capped at the last value.
+    _RESTART_DELAYS = (1.0, 2.0, 5.0, 10.0, 30.0)
+    # How long a fresh sing-box must survive before the switch counts as
+    # successful; port conflicts etc. exit well within this window.
+    _START_GRACE = 0.4
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._process: subprocess.Popen[str] | None = None
@@ -31,6 +39,13 @@ class ProtocolGateway:
         self._credentials: dict[str, str] = {}
         self._log: list[str] = []
         self._error = '尚未设置域名'
+        # Desired running state for crash self-heal; None after stop().
+        self._desired: dict | None = None
+        self._fingerprint = ''
+        self._generation = 0
+        self._restart_failures = 0
+        self._restart_pending = False
+        self._started_at = 0.0
 
     @property
     def settings_path(self) -> Path:
@@ -142,35 +157,222 @@ class ProtocolGateway:
                 'inbounds': inbounds, 'outbounds': outbounds,
                 'route': {'rules': rules, 'final': outbounds[0]['tag']}}
 
+    def _config_fingerprint(self, domain: str, document: dict) -> str:
+        """Identity of a running gateway: config plus certificate files.
+
+        Including cert mtime/size means a renewed certificate (same paths)
+        still triggers a restart so sing-box picks up the new cert, while
+        an unchanged slot set (e.g. another slot connecting, a tunnel
+        reconnecting on the same tun) leaves existing sessions alone.
+        """
+        cert_state = []
+        for path in self.certificate_paths(domain):
+            try:
+                stat = path.stat()
+                cert_state.append([stat.st_mtime_ns, stat.st_size])
+            except OSError:
+                cert_state.append(None)
+        payload = json.dumps({'document': document, 'cert': cert_state},
+                             sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+    @property
+    def _config_path(self) -> Path:
+        return config.DATA_DIR / 'sing-box.json'
+
+    def _write_candidate(self, document: dict) -> Path:
+        candidate = config.DATA_DIR / 'sing-box.candidate.json'
+        candidate.write_text(json.dumps(document, indent=2) + '\n', encoding='utf-8')
+        os.chmod(candidate, 0o600)
+        return candidate
+
+    def _check_config(self, path: Path) -> str:
+        """Validate a candidate config; '' when sing-box accepts it."""
+        try:
+            subprocess.run([config.SING_BOX_BIN, 'check', '-c', str(path)],
+                           check=True, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired) as exc:
+            details = getattr(exc, 'stderr', '') or getattr(exc, 'stdout', '') or str(exc)
+            return 'sing-box 配置校验失败：' + str(details).strip()[-500:]
+        return ''
+
+    def _launch(self, path: Path) -> tuple[subprocess.Popen[str] | None, str]:
+        try:
+            process = subprocess.Popen([config.SING_BOX_BIN, 'run', '-c', str(path)],
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, encoding='utf-8', errors='replace',
+                                       bufsize=1)
+        except OSError as exc:
+            return None, f'sing-box 启动失败：{exc}'
+        deadline = time.monotonic() + self._START_GRACE
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                break
+            time.sleep(0.02)
+        if process.poll() is not None:
+            try:
+                output, _ = process.communicate(timeout=2)
+            except Exception:
+                output = ''
+            detail = (output or '').strip()[-500:]
+            return None, ('sing-box 启动后立即退出'
+                          + (f'：{detail}' if detail else f'（退出码 {process.returncode}）'))
+        return process, ''
+
+    @staticmethod
+    def _stop_process(process: subprocess.Popen[str] | None) -> None:
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+    def _adopt(self, process: subprocess.Popen[str], desired: dict) -> None:
+        """Make `process` the current gateway and watch it for crashes."""
+        self._process = process
+        self._desired = desired
+        self._domain = desired['domain']
+        self._credentials = dict(desired['credentials'])
+        self._fingerprint = desired['fingerprint']
+        self._error = ''
+        self._started_at = time.monotonic()
+        self._generation += 1
+        generation = self._generation
+        threading.Thread(target=self._read_output, args=(process,),
+                         daemon=True).start()
+        threading.Thread(target=self._monitor, args=(process, generation),
+                         daemon=True).start()
+
+    def _keep_old_note(self) -> str:
+        if self._process is not None and self._process.poll() is None:
+            return '（旧协议服务继续运行，未受影响）'
+        return ''
+
     def start(self, domain: str, credentials: dict[str, str],
               slots: list[dict] | None = None) -> str:
+        """Validate first, switch second; unchanged config never restarts.
+
+        A failed validation or launch leaves the previously running
+        gateway serving existing sessions instead of taking every slot's
+        protocols offline.
+        """
         with self._lock:
-            self.stop()
-            self._domain, self._credentials = domain, dict(credentials)
+            document = self.config_document(domain, credentials, slots)
+            fingerprint = self._config_fingerprint(domain, document)
+            if (self._process is not None and self._process.poll() is None
+                    and fingerprint == self._fingerprint):
+                # Same users/interfaces/cert: connecting another slot or a
+                # tunnel reconnect must not drop existing protocol sessions.
+                self._domain = domain
+                self._credentials = dict(credentials)
+                self._error = ''
+                return ''
             if not self.certificate_ready(domain):
-                self._error = '先把域名解析到 VPS，再申请 HTTPS 证书'
+                self._error = ('先把域名解析到 VPS，再申请 HTTPS 证书'
+                               + self._keep_old_note())
                 return self._error
             if not shutil.which(config.SING_BOX_BIN):
-                self._error = '服务器未安装 sing-box。请在 VPS 重新运行安装脚本'
+                self._error = ('服务器未安装 sing-box。请在 VPS 重新运行安装脚本'
+                               + self._keep_old_note())
                 return self._error
-            path = config.DATA_DIR / 'sing-box.json'
-            path.write_text(json.dumps(self.config_document(domain, credentials, slots), indent=2) + '\n',
-                            encoding='utf-8')
-            os.chmod(path, 0o600)
-            try:
-                check = subprocess.run([config.SING_BOX_BIN, 'check', '-c', str(path)],
-                                       check=True, capture_output=True, text=True, timeout=15)
-                process = subprocess.Popen([config.SING_BOX_BIN, 'run', '-c', str(path)],
-                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                           text=True, encoding='utf-8', errors='replace', bufsize=1)
-            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                details = getattr(exc, 'stderr', '') or getattr(exc, 'stdout', '') or str(exc)
-                self._error = 'sing-box 启动失败：' + str(details).strip()[-500:]
+            candidate = self._write_candidate(document)
+            error = self._check_config(candidate)
+            if error:
+                candidate.unlink(missing_ok=True)
+                self._error = error + self._keep_old_note()
                 return self._error
-            self._process = process
-            self._error = ''
-            threading.Thread(target=self._read_output, args=(process,), daemon=True).start()
-            return ''
+            desired = {'domain': domain, 'credentials': dict(credentials),
+                       'document': document, 'fingerprint': fingerprint}
+            old_desired, old_process = self._desired, self._process
+            self._process = None
+            self._stop_process(old_process)
+            candidate.replace(self._config_path)
+            os.chmod(self._config_path, 0o600)
+            process, error = self._launch(self._config_path)
+            if process is not None:
+                self._restart_failures = 0
+                self._adopt(process, desired)
+                return ''
+            # New gateway would not stay up: roll back to the old config.
+            if old_desired is not None and old_desired['fingerprint'] != fingerprint:
+                rollback = self._write_candidate(old_desired['document'])
+                rollback.replace(self._config_path)
+                os.chmod(self._config_path, 0o600)
+                process, _ = self._launch(self._config_path)
+                if process is not None:
+                    self._adopt(process, old_desired)
+                    self._error = error + '（已恢复旧协议服务）'
+                    return self._error
+            # Nothing running: keep the desired state so the crash
+            # self-heal retries (e.g. the port frees up) with backoff.
+            self._desired = desired
+            self._domain = domain
+            self._credentials = dict(credentials)
+            self._fingerprint = fingerprint
+            self._generation += 1
+            self._error = error
+            self._schedule_restart_locked(self._generation)
+            return self._error
+
+    def _monitor(self, process: subprocess.Popen[str], generation: int) -> None:
+        process.wait()
+        with self._lock:
+            if (generation != self._generation or process is not self._process
+                    or self._desired is None):
+                return  # intentional stop or superseded by a newer gateway
+            self._process = None
+            if time.monotonic() - self._started_at > 60:
+                self._restart_failures = 0
+            self._error = f'sing-box 已退出（退出码 {process.returncode}），正在自动重启'
+            self._schedule_restart_locked(generation)
+
+    def _schedule_restart_locked(self, generation: int) -> None:
+        if self._restart_pending:
+            return
+        delay = self._RESTART_DELAYS[min(self._restart_failures,
+                                          len(self._RESTART_DELAYS) - 1)]
+        self._restart_failures += 1
+        self._restart_pending = True
+        threading.Thread(target=self._restart_after, args=(delay, generation),
+                         daemon=True).start()
+
+    def _restart_after(self, delay: float, generation: int) -> None:
+        time.sleep(delay)
+        with self._lock:
+            self._restart_pending = False
+            desired = self._desired
+            if (generation != self._generation or desired is None
+                    or (self._process is not None
+                        and self._process.poll() is None)):
+                # A newer start() may have failed while this restart was
+                # pending and been unable to schedule its own retry; hand
+                # over instead of leaving the desired gateway down.
+                if (desired is not None and (self._process is None
+                        or self._process.poll() is not None)):
+                    self._schedule_restart_locked(self._generation)
+                return
+            error = ''
+            if not self.certificate_ready(desired['domain']):
+                error = '先把域名解析到 VPS，再申请 HTTPS 证书'
+            elif not shutil.which(config.SING_BOX_BIN):
+                error = '服务器未安装 sing-box。请在 VPS 重新运行安装脚本'
+            else:
+                candidate = self._write_candidate(desired['document'])
+                error = self._check_config(candidate)
+                if not error:
+                    candidate.replace(self._config_path)
+                    os.chmod(self._config_path, 0o600)
+                    process, error = self._launch(self._config_path)
+                    if process is not None:
+                        self._adopt(process, desired)
+                        return
+                else:
+                    candidate.unlink(missing_ok=True)
+            self._error = error + '（将自动重试）'
+            self._schedule_restart_locked(generation)
 
     def _read_output(self, process: subprocess.Popen[str]) -> None:
         if process.stdout is None:
@@ -181,20 +383,19 @@ class ProtocolGateway:
                 self._log = self._log[-30:]
 
     def stop(self) -> None:
-        process, self._process = self._process, None
-        if process and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
+        with self._lock:
+            self._generation += 1  # pending self-heal must not resurrect
+            self._desired = None
+            self._fingerprint = ''
+            process, self._process = self._process, None
+            self._stop_process(process)
 
     def status(self) -> dict[str, object]:
         process = self._process
         running = process is not None and process.poll() is None
         return {'available': bool(running), 'domain': self._domain,
-                'error': self._error, 'log': list(self._log[-10:])}
+                'error': self._error, 'log': list(self._log[-10:]),
+                'restarting': bool(not running and self._desired is not None)}
 
     def links(self, host: str, socks: dict[str, str] | None = None, label: str = '',
               credentials: dict[str, str] | None = None) -> dict[str, str]:
