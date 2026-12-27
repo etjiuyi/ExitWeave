@@ -10,6 +10,7 @@ import ipaddress
 import os
 import platform
 import queue
+import shlex
 import shutil
 import re
 import socket
@@ -119,23 +120,159 @@ def _check_egress(interface: str) -> None:
                           + " | ".join(e for e in errors if e))
 
 
-def _prepare_config(config_text: str) -> str:
-    """Strip directives that make VPNGate tunnels drop shortly after connect.
+# --- OpenVPN config whitelist (S1) -------------------------------------
+# Node configs come from a public source / mirrors / pasted text and the
+# service runs as root, while standby probing executes configs without a
+# click.  Anything not explicitly safe is dropped and the config is
+# rebuilt, so directives such as script-security/up/down/plugin/
+# management (root command execution) can never reach OpenVPN.  File
+# references are dropped too: only inline <ca>/<cert>/<key> blocks pass.
+_SAFE_FLAG_DIRECTIVES = {
+    'client', 'nobind', 'persist-key', 'persist-tun', 'tls-client',
+    'float', 'fast-io', 'remote-random', 'mute-replay-warnings',
+    'auth-nocache', 'pull', 'tls-exit', 'single-session',
+}
+_SAFE_TOKEN_DIRECTIVES = {
+    'proto': {'udp', 'tcp', 'udp4', 'tcp4', 'udp6', 'tcp6',
+              'udp-client', 'tcp-client', 'udp4-client', 'tcp4-client',
+              'udp6-client', 'tcp6-client'},
+    'remote-cert-tls': {'server', 'client'},
+    'key-direction': {'0', '1'},
+    'auth-retry': {'none', 'nointeract', 'interact'},
+    'comp-lzo': {'no', 'yes', 'adaptive'},
+    'compress': {'', 'lzo', 'lz4', 'lz4-v2', 'stub', 'stub-v2'},
+    'allow-compression': {'no', 'yes', 'asym'},
+    'resolv-retry': None,  # infinite or seconds, checked below
+    'explicit-exit-notify': None,
+}
+_SAFE_NUMERIC_DIRECTIVES = {
+    'connect-retry', 'connect-retry-max', 'server-poll-timeout',
+    'hand-window', 'reneg-sec', 'tls-timeout', 'tun-mtu', 'fragment',
+    'mssfix', 'sndbuf', 'rcvbuf', 'replay-window', 'max-routes',
+    'connect-timeout', 'tls-version-min', 'tls-version-max',
+}
+_SAFE_VALUE_DIRECTIVES = {
+    'cipher', 'auth', 'data-ciphers', 'data-ciphers-fallback',
+    'tls-cipher', 'tls-ciphersuites', 'remote-cert-ku',
+    'remote-cert-eku', 'verify-x509-name', 'peer-fingerprint',
+    'ecdh-curve', 'providers',
+}
+_INLINE_BLOCKS = {'ca', 'cert', 'key', 'tls-auth', 'tls-crypt',
+                  'tls-crypt-v2', 'extra-certs', 'auth-user-pass',
+                  'pkcs12'}
+_HOST_RE = re.compile(r'^[A-Za-z0-9._:\[\]-]+$')
+_TOKEN_RE = re.compile(r'^[A-Za-z0-9._:+/@=,-]+$')
 
-    Some server configs carry ``inactive``/``ping`` settings that trigger an
-    inactivity restart seconds after "Initialization Sequence Completed".
-    """
-    kept = []
-    for line in config_text.splitlines():
-        stripped = line.strip().lower()
-        if stripped.startswith(('inactive', 'keepalive', 'ping ', 'ping-restart', 'ping-exit')):
+
+def _safe_directive(parts: list[str]) -> str | None:
+    if not parts:
+        return None
+    name = parts[0].lower().lstrip('-')
+    args = parts[1:]
+    if name in _SAFE_FLAG_DIRECTIVES:
+        return name if not args else None
+    if name == 'remote':
+        if len(args) not in (2, 3) or not _HOST_RE.match(args[0]):
+            return None
+        if not args[1].isdigit() or not 1 <= int(args[1]) <= 65535:
+            return None
+        if len(args) == 3 and args[2].lower() not in _SAFE_TOKEN_DIRECTIVES['proto']:
+            return None
+        return ' '.join(['remote', args[0], args[1]] +
+                        ([args[2].lower()] if len(args) == 3 else []))
+    if name in _SAFE_TOKEN_DIRECTIVES:
+        allowed = _SAFE_TOKEN_DIRECTIVES[name]
+        if name == 'compress' and not args:
+            return 'compress'
+        if len(args) != 1:
+            return None
+        value = args[0].lower()
+        if allowed is not None and value not in allowed:
+            return None
+        if name == 'resolv-retry' and value != 'infinite' and not value.isdigit():
+            return None
+        if name == 'explicit-exit-notify' and not value.isdigit():
+            return None
+        return f'{name} {value}'
+    if name in _SAFE_NUMERIC_DIRECTIVES:
+        if not 1 <= len(args) <= 2 or not all(
+                re.fullmatch(r'[0-9]+(\.[0-9]+)?', a) for a in args):
+            return None
+        return ' '.join([name, *args])
+    if name in _SAFE_VALUE_DIRECTIVES:
+        if not 1 <= len(args) <= 3 or not all(_TOKEN_RE.match(a) for a in args):
+            return None
+        return ' '.join([name, *args])
+    return None
+
+
+def _prepare_config(config_text: str) -> str:
+    """Rebuild an untrusted OpenVPN config from a directive whitelist.
+
+    Also drops inactive/ping/keepalive (servers that trigger an
+    inactivity restart seconds after connecting); ExitWeave appends its
+    own keepalive and ignores pushed inactivity exits and any pushed
+    script/route options."""
+    kept: list[str] = []
+    block: str | None = None
+    block_lines: list[str] = []
+    in_connection = False
+    for raw in config_text.splitlines():
+        line = raw.strip()
+        if block is not None:
+            if line.lower() == f'</{block}>':
+                kept.append(f'<{block}>')
+                kept.extend(block_lines)
+                kept.append(f'</{block}>')
+                block, block_lines = None, []
+            elif line and not line.startswith(('<', '#', ';')):
+                # PEM/base64/credential material only; a line that could
+                # break out of the block is discarded.
+                block_lines.append(line)
             continue
-        kept.append(line)
-    kept.append('')
-    kept.append('# ExitWeave: keep the tunnel alive, ignore pushed inactivity exits')
-    kept.append('keepalive 10 60')
-    kept.append('pull-filter ignore "inactive"')
-    kept.append('verb 3')
+        if not line or line.startswith(('#', ';')):
+            continue
+        lowered = line.lower()
+        if lowered == '<connection>':
+            in_connection = True
+            kept.append('<connection>')
+            continue
+        if lowered == '</connection>':
+            if in_connection:
+                kept.append('</connection>')
+            in_connection = False
+            continue
+        if lowered.startswith('<') and lowered.endswith('>'):
+            name = lowered[1:-1].strip()
+            if name in _INLINE_BLOCKS and not in_connection:
+                block, block_lines = name, []
+            continue
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            continue
+        safe = _safe_directive(parts)
+        if safe:
+            kept.append(safe)
+    if in_connection:
+        kept.append('</connection>')
+    if not any(line == 'client' for line in kept):
+        kept.insert(0, 'client')
+    kept.extend([
+        '',
+        '# ExitWeave: whitelisted config, no scripts, keep tunnel alive',
+        'script-security 0',
+        'keepalive 10 60',
+        'pull-filter ignore "inactive"',
+        'pull-filter ignore "up"',
+        'pull-filter ignore "down"',
+        'pull-filter ignore "plugin"',
+        'pull-filter ignore "management"',
+        'pull-filter ignore "route"',
+        'pull-filter ignore "redirect-gateway"',
+        'pull-filter ignore "dhcp-option"',
+        'verb 3',
+    ])
     return '\n'.join(kept) + '\n'
 
 
@@ -144,10 +281,8 @@ def _build_tunnel_config(config_text: str, interface: str) -> str:
     so a node that passes the test faces identical tunnel parameters
     when connecting. (The probe previously used pull-filter route
     ignores instead of route-nopull, a different path from connect.)"""
-    text = "\n".join(
-        line for line in _prepare_config(config_text).splitlines()
-        if not line.strip().lower().startswith(("dev ", "dev-node")))
-    return text + f"\ndev {interface}\nroute-nopull\nconnect-timeout 10\n"
+    return _prepare_config(config_text) + \
+        f"dev {interface}\nroute-nopull\nconnect-timeout 10\n"
 
 
 # Throwaway probe devices. A pool (instead of the single shared tun99)
@@ -264,6 +399,7 @@ class TunnelManager:
             log_path = path + ".log"
             process = subprocess.Popen(
                 [config.OPENVPN_BIN, "--config", path, "--auth-nocache",
+                 "--script-security", "0",
                  "--connect-retry-max", "1", "--log", log_path],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL, start_new_session=True)
@@ -356,7 +492,8 @@ class TunnelManager:
                 # Same builder as the node test probe.
                 stream.write(_build_tunnel_config(str(node["config"]),
                                                   self.interface))
-            command = [config.OPENVPN_BIN, "--config", str(self._config_path), "--auth-nocache"]
+            command = [config.OPENVPN_BIN, "--config", str(self._config_path),
+                       "--auth-nocache", "--script-security", "0"]
             with self._lock:
                 self._node = node
                 self._log = []

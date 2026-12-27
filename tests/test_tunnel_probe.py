@@ -75,7 +75,9 @@ class ProbeTests(unittest.TestCase):
     def test_probe_and_connect_share_config_builder(self):
         built = tunnel_mod._build_tunnel_config(CONFIG, "tun90")
         self.assertIn("dev tun90\nroute-nopull\nconnect-timeout 10\n", built)
-        self.assertNotIn("pull-filter ignore \"route", built)
+        # Pushed script/route options are ignored (S1 whitelist).
+        self.assertIn('pull-filter ignore "route"', built)
+        self.assertIn("script-security 0", built)
         # exactly one dev line (the node's own dev tun is stripped)
         self.assertEqual(built.count("\ndev "), 1)
 

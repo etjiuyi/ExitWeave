@@ -37,6 +37,13 @@ class _Slot:
         self.exit: dict[str, Any] | None = None
         self.egress_failures = 0
         self.egress_probe_at = 0.0
+        # Watchdog recovery state (S3/S4): when the tunnel entered
+        # 'connecting', and a pending auto-recovery after a failed
+        # restore so a transient outage is not permanent.
+        self.connecting_since: float | None = None
+        self.recovery_node: dict[str, Any] | None = None
+        self.recovery_at = 0.0
+        self.recovery_failures = 0
         self.protocol_generation: int | None = None
         self.settings: dict[str, Any] = ExitWeaveManager._default_slot_settings()
 
@@ -94,6 +101,10 @@ class ExitWeaveManager:
         self._fallback_limit = 5
         self._egress_probe_interval = 15.0
         self._egress_fail_threshold = 2
+        # A tunnel stuck in SIGUSR1 reconnect ('connecting') longer
+        # than this is treated as dead and replaced from standby.
+        self._connecting_timeout = 60.0
+        self._recovery_backoff = (30.0, 60.0, 120.0, 300.0)
         self._test_results: dict[str, dict[str, Any]] = {}
         self._testing_node_id: str | None = None
         self._standby_by_slot: dict[int, list[str]] = {i: [] for i in range(1, config.MAX_SLOTS + 1)}
@@ -266,8 +277,8 @@ class ExitWeaveManager:
                 self.enabled_slots = count
                 self._save_slot_state()
             for slot in self.slots[count:]:
-                if slot.exit:
-                    self._disconnect_slot(slot)
+                if slot.exit or slot.recovery_node:
+                    self._disconnect_slot(slot, cancel_recovery=True)
             self._event(f'启用槽位数已设为 {count}')
             if self._connected_slots():
                 self._start_protocols_safely()
@@ -428,25 +439,74 @@ class ExitWeaveManager:
                     return
                 self._check_slot(slot)
 
+    def _schedule_recovery(self, slot: _Slot, node: dict[str, Any]) -> None:
+        slot.recovery_node = dict(node)
+        delay = self._recovery_backoff[min(
+            slot.recovery_failures, len(self._recovery_backoff) - 1)]
+        slot.recovery_failures += 1
+        slot.recovery_at = time.monotonic() + delay
+        self._event(f'槽位 {slot.index} 自动恢复失败，{int(delay)} 秒后后台重试')
+
+    def _recover_slot(self, slot: _Slot, node: dict[str, Any],
+                      reason: str) -> None:
+        """Watchdog takeover: standby first, never under the state lock
+        (a restore can take minutes; snapshot/panel must stay live)."""
+        self._event(f'槽位 {slot.index} {reason}，正在自动用预备出口顶替')
+        self._disconnect_slot(slot)
+        restored, note = self._restore_exit(slot, node, '',
+                                            standby_first=True)
+        self._event(f'槽位 {slot.index} 自动顶替结果' + note)
+        if restored:
+            slot.recovery_node = None
+            slot.recovery_failures = 0
+        elif not self._stop.is_set():
+            self._schedule_recovery(slot, node)
+
     def _check_slot(self, slot: _Slot) -> None:
+        now = time.monotonic()
         with self.lock:
-            if not slot.exit:
-                return
-            current = slot.tunnel.status()
-            if current['status'] == 'down':
-                node = slot.tunnel.active_node()
+            has_exit = bool(slot.exit)
+            recovery_node = slot.recovery_node
+            recovery_due = bool(recovery_node) and now >= slot.recovery_at
+        if not has_exit:
+            # A failed restore used to clear the exit and the watchdog
+            # never looked at the slot again. Retry with backoff until
+            # a standby/fallback connects or the user disconnects.
+            if recovery_due and recovery_node and not self._stop.is_set():
+                self._recover_slot(slot, recovery_node, '后台重试恢复')
+            return
+        current = slot.tunnel.status()
+        status = current['status']
+        with self.lock:
+            if slot.exit:
+                slot.exit['status'] = status
+        if status == 'down':
+            node = slot.tunnel.active_node()
+            slot.connecting_since = None
+            if node and not self._stop.is_set():
+                self._recover_slot(slot, node, '隧道已断开')
+            else:
                 self._disconnect_slot(slot)
+            return
+        if status == 'connecting':
+            # OpenVPN alive but stuck in a SIGUSR1 reconnect loop used
+            # to sit in 'connecting' forever; cap it and take over.
+            if slot.connecting_since is None:
+                slot.connecting_since = now
+            elif now - slot.connecting_since >= self._connecting_timeout:
+                node = slot.tunnel.active_node()
+                slot.connecting_since = None
                 if node and not self._stop.is_set():
-                    self._event(f'槽位 {slot.index} 隧道已断开，正在自动用预备出口顶替')
-                    restored, note = self._restore_exit(slot, node, '')
-                    self._event(f'槽位 {slot.index} 自动顶替结果' + note)
-                return
-            slot.exit['status'] = current['status']
-            if current['status'] != 'up':
-                return
+                    self._recover_slot(
+                        slot, node,
+                        f'隧道重连超过 {int(self._connecting_timeout)} 秒未恢复')
+                else:
+                    self._disconnect_slot(slot)
+            return
+        slot.connecting_since = None
         # OpenVPN can stay alive while forwarding silently dies (503).
-        if time.monotonic() >= slot.egress_probe_at:
-            slot.egress_probe_at = time.monotonic() + self._egress_probe_interval
+        if now >= slot.egress_probe_at:
+            slot.egress_probe_at = now + self._egress_probe_interval
             if slot.tunnel.egress_ok():
                 slot.egress_failures = 0
             else:
@@ -455,10 +515,8 @@ class ExitWeaveManager:
                 if slot.egress_failures >= self._egress_fail_threshold:
                     slot.egress_failures = 0
                     node = slot.tunnel.active_node()
-                    if node:
-                        self._event(f'槽位 {slot.index} 出站已无响应，正在自动重连/顶替')
-                        restored, note = self._restore_exit(slot, node, '')
-                        self._event(f'槽位 {slot.index} 自动重连结果' + note)
+                    if node and not self._stop.is_set():
+                        self._recover_slot(slot, node, '出站已无响应')
                     return
         with self.lock:
             if not slot.exit:
@@ -991,7 +1049,7 @@ class ExitWeaveManager:
                 except Exception:
                     node = target.exit
                 if not self._slot_allows(node, target):
-                    self._disconnect_slot(target)
+                    self._disconnect_slot(target, cancel_recovery=True)
                     self._event(f'槽位 {target.index} 出口不符合该槽新设置，已断开')
         return {**target.settings, 'slot': target.index,
                 'favorite_node_ids': list(self._favorite_node_ids)}
@@ -1006,11 +1064,63 @@ class ExitWeaveManager:
             self._save_routing()
             return {'favorite_node_ids': list(favs)}
 
-    def _restore_exit(self, slot: _Slot, previous_node: dict[str, Any],
-                      failed_node_id: str) -> tuple[bool, str]:
-        """Retry the slot's previous exit, then fall back (standby first)."""
+    def _fallback_candidates(self, slot: _Slot, exclude_ids: set[str],
+                             standby_only: bool = False) -> list[dict[str, Any]]:
+        used = {str(s.exit.get('node_id')) for s in self.slots if s.exit}
+        standby = list(self._standby_by_slot.get(slot.index, []))
+        with self.lock:
+            candidates = [dict(n) for n in self.nodes
+                          if str(n.get('id')) not in exclude_ids
+                          and str(n.get('id')) not in used
+                          and n.get('config')
+                          and self._slot_allows(n, slot)
+                          and (not standby_only
+                               or str(n.get('id')) in standby)]
+        candidates.sort(key=lambda n: (
+            0 if str(n.get('id')) in standby else 1,
+            standby.index(str(n.get('id'))) if str(n.get('id')) in standby else 0,
+            n.get('ping') if isinstance(n.get('ping'), (int, float)) else 10**9))
+        return candidates
+
+    def _try_candidates(self, slot: _Slot, candidates: list[dict[str, Any]],
+                        limit: int) -> tuple[bool, str, Exception | None]:
         last_error: Exception | None = None
-        attempts = self._restore_attempts if self._slot_allows(previous_node, slot) else 0
+        for candidate in candidates[:limit]:
+            if self._stop.is_set():
+                break
+            try:
+                self._connect(str(candidate['id']), node=candidate, slot=slot)
+                return True, (f"；已由预备/备用出口 "
+                              f"{candidate.get('hostname') or candidate['id']} "
+                              f"顶替槽位 {slot.index}"), None
+            except Exception as exc:
+                last_error = exc
+                self._event(f"槽位 {slot.index} 备用出口 {candidate.get('hostname') or candidate['id']} 连接失败：{exc}")
+        return False, '', last_error
+
+    def _restore_exit(self, slot: _Slot, previous_node: dict[str, Any],
+                      failed_node_id: str,
+                      standby_first: bool = False) -> tuple[bool, str]:
+        """Restore a slot exit.
+
+        Manual switch failure: retry the previous exit, then fall back
+        (standby first among fallbacks).  Watchdog takeover
+        (standby_first): the previous exit just died, so pre-tested
+        standby exits go first and the dead node is only retried once
+        afterwards, instead of burning 3 attempts on it while the
+        network is down."""
+        last_error: Exception | None = None
+        exclude = {str(failed_node_id), str(previous_node.get('id'))}
+        if standby_first:
+            ok, note, last_error = self._try_candidates(
+                slot, self._fallback_candidates(slot, exclude,
+                                                standby_only=True),
+                self._fallback_limit)
+            if ok:
+                return True, note
+            attempts = 1 if self._slot_allows(previous_node, slot) else 0
+        else:
+            attempts = self._restore_attempts if self._slot_allows(previous_node, slot) else 0
         for attempt in range(1, attempts + 1):
             if self._stop.is_set():
                 break
@@ -1027,25 +1137,12 @@ class ExitWeaveManager:
                 self._event(f'槽位 {slot.index} 恢复原出口第 {attempt} 次失败：{exc}')
                 if attempt < attempts:
                     self._stop.wait(self._restore_delay)
-        used = {str(s.exit.get('node_id')) for s in self.slots if s.exit}
-        with self.lock:
-            candidates = [dict(n) for n in self.nodes
-                          if n.get('id') not in (failed_node_id, previous_node.get('id'))
-                          and str(n.get('id')) not in used
-                          and n.get('config')
-                          and self._slot_allows(n, slot)]
-        standby = list(self._standby_by_slot.get(slot.index, []))
-        candidates.sort(key=lambda n: (0 if str(n.get('id')) in standby else 1, n.get('ping') if isinstance(n.get('ping'), (int, float)) else 10**9))
-        for candidate in candidates[:self._fallback_limit]:
-            if self._stop.is_set():
-                break
-            try:
-                self._connect(str(candidate['id']), node=candidate, slot=slot)
-                return True, f"；原出口恢复失败，已由预备/备用出口 {candidate.get('hostname') or candidate['id']} 顶替槽位 {slot.index}"
-            except Exception as exc:
-                last_error = exc
-                self._event(f"槽位 {slot.index} 备用出口 {candidate.get('hostname') or candidate['id']} 连接失败：{exc}")
-        return False, f'；恢复原出口也失败：{last_error}'
+        ok, note, error = self._try_candidates(
+            slot, self._fallback_candidates(slot, exclude),
+            self._fallback_limit)
+        if ok:
+            return True, note
+        return False, f'；恢复原出口也失败：{error or last_error}'
 
     def _connect(self, node_id: str, node: dict[str, Any] | None = None,
                  slot: _Slot | None = None) -> dict[str, Any]:
@@ -1110,6 +1207,9 @@ class ExitWeaveManager:
         self._protocol_retry_at = time.monotonic() + 5
         slot.egress_failures = 0
         slot.egress_probe_at = time.monotonic() + self._egress_probe_interval
+        slot.connecting_since = None
+        slot.recovery_node = None
+        slot.recovery_failures = 0
         if protocol_error:
             self._event(f'槽位 {slot.index} OpenVPN 已连接，但协议服务未就绪：{protocol_error}')
         with self.lock:
@@ -1130,10 +1230,16 @@ class ExitWeaveManager:
                                     message='连接任务已取消')
             targets = self.slots[:self.enabled_slots] if slot is None else [self._slot(slot)]
             for target in targets:
-                self._disconnect_slot(target)
+                # Manual disconnect must not auto-reconnect.
+                self._disconnect_slot(target, cancel_recovery=True)
 
-    def _disconnect_slot(self, slot: _Slot) -> None:
+    def _disconnect_slot(self, slot: _Slot,
+                         cancel_recovery: bool = False) -> None:
         slot.protocol_generation = None
+        slot.connecting_since = None
+        if cancel_recovery:
+            slot.recovery_node = None
+            slot.recovery_failures = 0
         with self.lock:
             socks, slot.socks = slot.socks, None
             had_exit = slot.exit is not None or slot.tunnel.active_node() is not None
@@ -1275,7 +1381,7 @@ class ExitWeaveManager:
                 except ValueError:
                     node = target.exit
                 if node.get("ip_type") != "residential" or node.get("risk_level") == "high":
-                    self._disconnect_slot(target)
+                    self._disconnect_slot(target, cancel_recovery=True)
                     self._event(f"槽位 {target.index} 仅家宽已开启，已断开不符合条件的出口")
 
     def snapshot(self) -> dict[str, Any]:
