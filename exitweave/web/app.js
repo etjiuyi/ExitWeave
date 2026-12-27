@@ -1,14 +1,21 @@
-// 深浅切换（墨夜金为深色，浅色占位）
+// 深浅切换（墨夜金为深色，群山入牖为浅色）；初始主题已由 index.html head 内联脚本
+// 在样式表之前同步恢复，避免浅色刷新闪深色，这里只处理点击切换。
 (() => {
-  const saved = localStorage.getItem('exitweave-theme');
-  if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved;
+  const applyTheme = (theme) => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme;
+    root.style.backgroundColor = theme === 'light' ? '#f6f0e2' : '#060b18';
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.content = theme === 'light' ? '#f6f0e2' : '#101820';
+  };
   document.addEventListener('DOMContentLoaded', () => {
     const btn = document.getElementById('theme-toggle');
     if (!btn) return;
     btn.addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-      document.documentElement.dataset.theme = next;
-      localStorage.setItem('exitweave-theme', next);
+      applyTheme(next);
+      try { localStorage.setItem('exitweave-theme', next); } catch (e) { /* 忽略 */ }
     });
   });
 })();
