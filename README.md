@@ -29,7 +29,7 @@ ExitWeave 是一个 Linux VPS 项目。它读取 VPNGate 节点目录，尝试�
 2. **开 VPS 防火墙/安全组**：脚本不会替你修改服务商防火墙。先允许 TCP `8787`（面板 HTTP，来源建议限制为你自己的公网 IP，IPv4 用 `你的公网IP/32`）。要用域名证书与协议功能，再允许 TCP `80`（申请证书）、`443`（面板 HTTPS 与订阅）、`20001`/`20002`/`20003`（VLESS/VMess/Trojan）。要用远程 SOCKS5，再允许对应端口（槽位1=`20000`，槽位2-10=`21002-21010`），来源同样建议限制为自己的公网 IP。
 3. **在 VPS 终端运行一键脚本**（需 root/sudo；首次运行前确认 `/opt/ExitWeave` 没有不相关文件，并确保 VPS 带外控制台可用）：
 
-        curl -fsSL https://raw.githubusercontent.com/fengyuemoo/ExitWeave/main/install.sh -o exitweave-install.sh && sudo bash exitweave-install.sh
+        curl -fsSL https://raw.githubusercontent.com/etjiuyi/ExitWeave/main/install.sh -o exitweave-install.sh && sudo bash exitweave-install.sh
 
    脚本会：安装依赖（git/python3/OpenVPN/iproute2/certbot，以及 sing-box 官方源）、克隆或快进更新 `/opt/ExitWeave`、运行只读预检、生成管理令牌写入 `/etc/exitweave/exitweave.env`（仅 root 可读）、启用并启动 systemd 服务、安装 `exitweave-info` 命令和 certbot 续期后重启服务的 hook，最后打印管理令牌和面板地址。脚本**不会**自动连接 VPN 节点，也**不会**自动申请证书。
 4. **安装时填写面板域名**：交互终端会询问“面板域名（可留空）”。填第 1 步的域名，结束时会显示 `http://域名:8787/`；留空则显示 VPS 公网 IPv4 地址。注意：这里填的域名**只用于显示面板地址**，脚本不校验 DNS 是否解析到本机，也不把它传给证书/协议设置——第 6 步还要在面板里把同一域名再填一遍。

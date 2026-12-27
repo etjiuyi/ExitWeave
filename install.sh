@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly REPOSITORY_URL="https://github.com/fengyuemoo/ExitWeave.git"
+readonly REPOSITORY_URL="https://github.com/etjiuyi/ExitWeave.git"
 readonly INSTALL_DIR="/opt/ExitWeave"
 readonly ENV_DIR="/etc/exitweave"
 readonly ENV_FILE="/etc/exitweave/exitweave.env"
@@ -46,7 +46,7 @@ fi
 if [[ -e "$INSTALL_DIR" ]]; then
   [[ -d "$INSTALL_DIR/.git" ]] || fail "$INSTALL_DIR 已存在且不是 Git 仓库，未覆盖任何文件。"
   origin="$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)"
-  [[ "$origin" == "$REPOSITORY_URL" || "$origin" == "git@github.com:fengyuemoo/ExitWeave.git" ]] || fail "$INSTALL_DIR 的 origin 不是预期仓库，未修改现有目录。"
+  [[ "$origin" == "$REPOSITORY_URL" || "$origin" == "git@github.com:etjiuyi/ExitWeave.git" ]] || fail "$INSTALL_DIR 的 origin 不是预期仓库，未修改现有目录。"
   [[ -z "$(git -C "$INSTALL_DIR" status --porcelain)" ]] || fail "$INSTALL_DIR 有未提交修改，未覆盖现有文件。"
 fi
 

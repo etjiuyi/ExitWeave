@@ -70,7 +70,7 @@ class UpdateManager:
         if Path(self._git("rev-parse", "--show-toplevel")).resolve() != self.repo_dir:
             raise UpdateError("项目目录不是独立的 Git 仓库")
         if self._git("remote", "get-url", "origin") not in {
-            REPOSITORY, "git@github.com:fengyuemoo/ExitWeave.git",
+            REPOSITORY, "git@github.com:etjiuyi/ExitWeave.git",
         }:
             raise UpdateError("仓库 origin 与 ExitWeave 配置不一致")
         if self._git("branch", "--show-current") != BRANCH:
