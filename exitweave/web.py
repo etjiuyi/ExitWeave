@@ -23,14 +23,12 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 def write_all(wfile, payload: bytes, sock=None) -> None:
     """Write every byte, retrying TLS would-block errors.
 
-    The handler socket has a timeout (non-blocking internally): over
-    HTTPS a single send returns at most one TLS record (~16 KiB) and,
-    once the send buffer fills on a real network path, raises
-    SSLWantWriteError instead of blocking. The previous loop handled
-    partial writes but that exception aborted the response mid-file
-    (style.css arrived as 16384/32768/49152 bytes, small artwork as
-    0), leaving blank panel sections. Send in TLS-record-sized chunks
-    and wait for writability on would-block until a deadline.
+    Send directly on the socket when one is available: the buffered
+    file wrapper converts a would-block send into a ``None`` return,
+    losing the distinction between "nothing sent, wait" and progress.
+    ``sock.send`` reports exactly how many bytes were accepted, so a
+    retry after SSLWantWriteError never duplicates or skips data.
+    Chunks stay below one TLS record so a slow path drains steadily.
     """
     if sock is None:
         sock = getattr(wfile, "_sock", None)
@@ -38,7 +36,10 @@ def write_all(wfile, payload: bytes, sock=None) -> None:
     deadline = time.monotonic() + 120
     while view:
         try:
-            written = wfile.write(view[:16384])
+            if sock is not None:
+                written = sock.send(view[:8192])
+            else:
+                written = wfile.write(view[:8192])
         except (ssl.SSLWantWriteError, BlockingIOError):
             written = 0
             if sock is not None:
@@ -50,9 +51,13 @@ def write_all(wfile, payload: bytes, sock=None) -> None:
         if not written:
             if time.monotonic() >= deadline:
                 raise ConnectionResetError("timed out while sending response")
+            if sock is not None:
+                # Would-block reported as 0/None: wait, don't spin.
+                select.select([], [sock], [], min(1.0, max(0.0, deadline - time.monotonic())))
             continue
         view = view[written:]
-    wfile.flush()
+    if sock is None:
+        wfile.flush()
 
 
 class ExitWeaveHTTPServer(ThreadingHTTPServer):
@@ -64,7 +69,12 @@ class ExitWeaveHTTPServer(ThreadingHTTPServer):
     def get_request(self):
         while True:
             sock, addr = super().get_request()
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             if self.ssl_context is None:
+                sock.settimeout(60)
                 return sock, addr
             sock.settimeout(10)
             try:
@@ -171,9 +181,62 @@ class SubscriptionHTTPServer:
 def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "ExitWeave/0.1"
+        # HTTP/1.1 keep-alive: with HTTP/1.0 the server closed the
+        # socket as soon as the response was queued. If the client
+        # (browser/proxy) had anything else in flight on that socket,
+        # the kernel answered the close with RST and the client
+        # discarded response bytes it had not read yet -- style.css
+        # arrived as exactly 2-4 TLS records, small artwork as 0,
+        # while loopback tests always passed. Keep-alive plus the
+        # graceful drain in finish() removes that race. Every
+        # response path sets Content-Length, as 1.1 requires.
+        protocol_version = "HTTP/1.1"
+        timeout = 60
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
+
+        def finish(self) -> None:
+            # Graceful close: signal end-of-response, then drain
+            # whatever the client still sends until it closes, so the
+            # final close() finds an empty receive queue and cannot
+            # turn into an RST that discards unread response data.
+            try:
+                self.wfile.flush()
+            except Exception:
+                pass
+            if getattr(self, "close_connection", True):
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+                deadline = time.monotonic() + 15
+                drained = 0
+                while drained <= 4 * 1024 * 1024:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        self.connection.settimeout(min(5.0, remaining))
+                        chunk = self.connection.recv(65536)
+                    except Exception:
+                        break
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            try:
+                super().finish()
+            except Exception:
+                pass
+
+        def send_error(self, code, message=None, explain=None) -> None:
+            # Base class writes the error body through wfile directly;
+            # a client that already went away would raise here and
+            # spam the journal. The response is moot at that point.
+            try:
+                super().send_error(code, message, explain)
+            except Exception:
+                self.close_connection = True
 
         def flush_headers(self) -> None:
             # Base class does one raw write; over TLS that can raise
@@ -247,7 +310,16 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
                 self.send_error(503, "Web 文件尚未准备好")
                 return
             mime = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml"}.get(filename.suffix, "application/octet-stream")
+            # Text assets compress ~5x (style.css 73 KiB -> 15 KiB):
+            # fewer bytes in flight on a slow path, less to lose.
+            gzipped = (filename.suffix in {".html", ".js", ".css", ".svg"}
+                       and 'gzip' in self.headers.get('Accept-Encoding', ''))
+            if gzipped:
+                payload = gzip.compress(payload)
             self.send_response(200)
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("X-Content-Type-Options", "nosniff")
