@@ -36,7 +36,14 @@ CLASSIFICATION_VERSION = 3  # v3: 中文地点（ip-api lang=zh-CN），旧缓�
 NODE_POOL_TTL = 72 * 60 * 60
 NODE_POOL_FILE = config.DATA_DIR / "node_pool.json"
 DELETED_NODES_FILE = config.DATA_DIR / "deleted_nodes.json"
+# 负缓存：查不到/查不出类型的 IP 不要每轮刷新（10 分钟）都重查两个
+# 供应商，否则 941 节点会形成请求风暴并触发供应商限流（403 冷却 24h）。
+UNKNOWN_RETRY_TTL = 12 * 60 * 60   # 供应商有数据但类型未知：12 小时后再查
+FAILED_RETRY_TTL = 60 * 60         # 供应商无数据/失败：1 小时后再查
+ZH_RETRY_INTERVAL = 300            # 只缺中文地点时单独重试地点，不重查供应商
 _cache_lock = threading.RLock()
+_pool_lock = threading.Lock()
+_enrich_lock = threading.Lock()  # 分类单飞：同一时间只跑一轮 enrich
 _provider_lock = threading.Lock()
 _provider_cooldowns: dict[str, float] = {}
 _asn_cache: dict[str, tuple[str, float]] = {}
@@ -426,21 +433,51 @@ _CLASSIFICATION_FIELDS = (
 )
 
 
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """原子写 JSON：先写同目录临时文件并 fsync，再 replace 覆盖。
+
+    旧实现直接 write_text，崩溃/断电会留下半份 JSON，重启后节点池
+    全清、已删节点全部复活。序列化在动文件之前完成，失败时原文件
+    保持完好。
+    """
+    text = json.dumps(payload, ensure_ascii=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        Path(name).replace(path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    try:  # 目录项落盘，断电后 rename 本身不丢
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def merge_node_pool(existing: list[dict[str, Any]], found: list[dict[str, Any]],
                     now: float | None = None, ttl: float = NODE_POOL_TTL) -> list[dict[str, Any]]:
-    """把本次刷新并入节点池：保留 24 小时内见过的节点，过期丢弃。
+    """把本次刷新并入节点池：保留 TTL 内见过的节点，过期丢弃。
 
     VPNGate 每次只返回约 100 个节点且轮换，累积多轮结果才能覆盖
     美国、英国、法国等低占比国家。刷新到的节点更新字段但保留已有
-    分类结果，避免每次刷新都回到 unknown。
+    分类结果，避免每次刷新都回到 unknown。手动添加的节点不参与
+    TTL 过期——刷新永远不会命中它们，按 TTL 删等于 3 天后静默丢失
+    用户自己加的节点；只能由用户手动删除。
     """
     now = time.time() if now is None else now
     pool: dict[str, dict[str, Any]] = {}
     for node in existing:
         last_seen = node.get("last_seen")
-        if not isinstance(last_seen, (int, float)):
+        if not isinstance(last_seen, (int, float)) or isinstance(last_seen, bool):
             last_seen = now
-        if now - last_seen <= ttl:
+        if node.get("manual") or now - last_seen <= ttl:
             node["country"] = country_zh(node.get("country_short"), node.get("country"))
             if node.get("location"):
                 node["location"] = simplify_location(node["location"])
@@ -453,6 +490,8 @@ def merge_node_pool(existing: list[dict[str, Any]], found: list[dict[str, Any]],
             for key in _CLASSIFICATION_FIELDS:
                 if key in previous:
                     node[key] = previous[key]
+            if previous.get("manual"):
+                node["manual"] = True
             node["first_seen"] = previous.get("first_seen", now)
         else:
             node.setdefault("first_seen", now)
@@ -461,36 +500,51 @@ def merge_node_pool(existing: list[dict[str, Any]], found: list[dict[str, Any]],
     return list(pool.values())
 
 def save_node_pool(pool: list[dict[str, Any]]) -> None:
-    try:
-        NODE_POOL_FILE.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
-    except OSError:
-        pass
+    with _pool_lock:
+        try:
+            _atomic_write_json(NODE_POOL_FILE, pool)
+        except (OSError, TypeError, ValueError):
+            pass
 
 def load_node_pool() -> list[dict[str, Any]]:
     try:
         data = json.loads(NODE_POOL_FILE.read_text(encoding="utf-8"))
-        now = time.time()
-        pool = [n for n in data if isinstance(n, dict) and n.get("id")
-                and now - float(n.get("last_seen") or now) <= NODE_POOL_TTL]
-        for node in pool:  # 存量池国家名就地中文化、地点简化到市，刷新/重启即生效
-            node["country"] = country_zh(node.get("country_short"), node.get("country"))
-            if node.get("location"):
-                node["location"] = simplify_location(node["location"])
-        return pool
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError):
         return []
+    if not isinstance(data, list):
+        return []
+    now = time.time()
+    pool: list[dict[str, Any]] = []
+    for node in data:  # 坏一条只跳过一条，不能清掉全池（含手动节点）
+        if not isinstance(node, dict) or not node.get("id"):
+            continue
+        try:
+            last_seen = float(node.get("last_seen") or now)
+        except (TypeError, ValueError):
+            continue
+        if not node.get("manual") and now - last_seen > NODE_POOL_TTL:
+            continue
+        node["country"] = country_zh(node.get("country_short"), node.get("country"))
+        if node.get("location"):
+            node["location"] = simplify_location(node["location"])
+        pool.append(node)
+    return pool
 
 def load_deleted_node_ids() -> set[str]:
     try:
-        return {str(x) for x in json.loads(DELETED_NODES_FILE.read_text(encoding="utf-8"))}
-    except (OSError, ValueError, TypeError):
+        data = json.loads(DELETED_NODES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return set()
+    if not isinstance(data, list):
+        return set()
+    return {x for x in data if isinstance(x, str) and x}
 
 def save_deleted_node_ids(ids: set[str]) -> None:
-    try:
-        DELETED_NODES_FILE.write_text(json.dumps(sorted(ids)), encoding="utf-8")
-    except OSError:
-        pass
+    with _pool_lock:
+        try:
+            _atomic_write_json(DELETED_NODES_FILE, sorted(ids))
+        except (OSError, TypeError, ValueError):
+            pass
 
 def public_ip(value: Any) -> str:
     if not isinstance(value, str) or "%" in value:
@@ -537,19 +591,12 @@ def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
     """原子写缓存，避免进程中断留下半份 JSON。"""
     with _cache_lock:
         try:
-            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
             now = time.time()
             clean = {ip: entry for ip, entry in cache.items()
                      if isinstance(entry, dict) and isinstance(entry.get("cached_at"), (int, float))
                      and 0 <= now - entry["cached_at"] < IP_CACHE_TTL}
-            fd, name = tempfile.mkstemp(prefix=".ip-cache-", dir=config.DATA_DIR)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(clean, stream, ensure_ascii=False, indent=2)
-                Path(name).replace(IP_CACHE_FILE)
-            finally:
-                Path(name).unlink(missing_ok=True)
-        except OSError:
+            _atomic_write_json(IP_CACHE_FILE, clean)
+        except (OSError, TypeError, ValueError):
             pass
 
 
@@ -762,7 +809,8 @@ def asn_category(value: Any) -> str:
     valid = isinstance(data, dict) and str(data.get("asn")) == number and isinstance(data.get("metadata"), dict)
     category = str(data["metadata"].get("category") or "unclassified") if valid else ""
     with _cache_lock:
-        _asn_cache[number] = (category, time.monotonic() + (config.ASN_CACHE_TTL if valid else 300))
+        # 负缓存 1 小时：查不到的 ASN 不要每轮刷新都重拉 GitHub
+        _asn_cache[number] = (category, time.monotonic() + (config.ASN_CACHE_TTL if valid else FAILED_RETRY_TTL))
     return category
 
 
@@ -775,11 +823,28 @@ def apply_ip_cache_entry(node: dict[str, Any], entry: dict[str, Any]) -> None:
             node[key] = simplify_location(entry[key]) if key == "location" else entry[key]
 
 
+def _entry_ttl(entry: dict[str, Any]) -> float:
+    retry = entry.get("retry_ttl")
+    if isinstance(retry, (int, float)) and not isinstance(retry, bool) and retry > 0:
+        return float(retry)
+    if entry.get("retry_lookup"):  # 旧格式缓存：5 分钟后重查一次即迁移新格式
+        return 300.0
+    return float(IP_CACHE_TTL)
+
+
 def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
-    """并发查询不同出口 IP，去重并使用持久化缓存。"""
+    """分类单飞：刷新、手加节点、单节点分类可能同时触发，串行执行，
+    后到的一轮直接命中前一轮刚落盘的缓存，不重复打供应商。"""
+    with _enrich_lock:
+        _enrich_ip_info_locked(nodes)
+
+
+def _enrich_ip_info_locked(nodes: list[dict[str, Any]]) -> None:
+    """并发查询不同出口 IP，去重并使用持久化缓存（含负缓存）。"""
     cache = load_ip_cache()
     now = time.time()
     pending: list[str] = []
+    zh_pending: list[str] = []
     by_ip: dict[str, list[dict[str, Any]]] = {}
     for node in nodes:
         ip = public_ip(node.get("ip") or node.get("remote_host"))
@@ -790,34 +855,79 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
         by_ip.setdefault(ip, []).append(node)
         entry = cache.get(ip)
         if isinstance(entry, dict) and entry.get("classification_version") == CLASSIFICATION_VERSION:
-            age = now - entry.get("cached_at", 0)
-            ttl = 300 if entry.get("retry_lookup") else IP_CACHE_TTL
-            if 0 <= age < ttl:
-                for target in by_ip[ip]:
-                    apply_ip_cache_entry(target, entry)
+            cached_at = entry.get("cached_at")
+            age = now - cached_at if isinstance(cached_at, (int, float)) else -1
+            if 0 <= age < _entry_ttl(entry):
+                if not entry.get("negative"):
+                    for target in by_ip[ip]:
+                        apply_ip_cache_entry(target, entry)
+                # 只缺中文地点：单独重试地点批量接口，不重查两个供应商
+                checked = entry.get("zh_checked_at")
+                if (entry.get("zh_missing") and ip not in zh_pending
+                        and (not isinstance(checked, (int, float))
+                             or now - checked >= ZH_RETRY_INTERVAL)):
+                    zh_pending.append(ip)
                 continue
         if ip not in pending:
             pending.append(ip)
-    if pending:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
-            reports = dict(zip(pending, pool.map(query_public_ip, pending)))
-        zh = zh_locations(pending)
+    if pending or zh_pending:
+        reports: dict[str, dict[str, Any]] = {}
+        if pending:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(pending))) as pool:
+                reports = dict(zip(pending, pool.map(query_public_ip, pending)))
+        zh_targets = [ip for ip, report in reports.items() if report] + zh_pending
+        zh = zh_locations(zh_targets) if zh_targets else {}
+        for ip in zh_pending:
+            entry = cache[ip]
+            entry["zh_checked_at"] = now
+            if zh.get(ip):
+                entry["location"] = zh[ip]
+                entry["zh_missing"] = False
+                for node in by_ip[ip]:
+                    apply_ip_cache_entry(node, entry)
         for ip, report in reports.items():
             if report:
                 if zh.get(ip):
                     report["location"] = zh[ip]
-                entry = {**report, "classification_version": CLASSIFICATION_VERSION, "cached_at": now,
-                         # 中文地点没拿到（限流/失败）时 5 分钟后重试，不把英文缓存一周
-                         "retry_lookup": report.get("ip_type") == "unknown" or ip not in zh}
+                entry = {**report, "classification_version": CLASSIFICATION_VERSION,
+                         "cached_at": now, "zh_missing": ip not in zh,
+                         "zh_checked_at": now}
+                if report.get("ip_type") == "unknown":
+                    # 类型未知负缓存 12 小时，不再每轮刷新重查
+                    entry["retry_ttl"] = UNKNOWN_RETRY_TTL
                 cache[ip] = entry
                 for node in by_ip[ip]:
                     apply_ip_cache_entry(node, entry)
+            else:
+                previous = cache.get(ip)
+                if (isinstance(previous, dict) and not previous.get("negative")
+                        and previous.get("classification_version") == CLASSIFICATION_VERSION):
+                    # 供应商暂时全挂：保留旧分类，1 小时后再试，不清成未知
+                    entry = {**previous, "cached_at": now,
+                             "retry_ttl": FAILED_RETRY_TTL}
+                    entry.pop("retry_lookup", None)
+                    cache[ip] = entry
+                    for node in by_ip[ip]:
+                        apply_ip_cache_entry(node, entry)
+                else:
+                    # 负缓存：失败结果也落盘，1 小时内不再重查
+                    cache[ip] = {"classification_version": CLASSIFICATION_VERSION,
+                                 "cached_at": now, "negative": True,
+                                 "retry_ttl": FAILED_RETRY_TTL}
         save_ip_cache(cache)
     # 住宅判定收紧：需要 ISP 类别证据，且无机房/移动/代理/Tor 标记。
     # is_vpn 不排除——VPNGate 节点本身就是 VPN 服务器，该标记只计风险。
+    # ASN 类别按不同 ASN 并发预取，避免 unknown 节点逐个串行拉 GitHub。
+    unknown_asns = sorted({str(node["asn"]) for node in nodes
+                           if node.get("ip_type") == "unknown" and node.get("asn")})
+    asn_categories: dict[str, str] = {}
+    if unknown_asns:
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(4, len(unknown_asns))) as pool:
+            asn_categories = dict(zip(unknown_asns, pool.map(asn_category, unknown_asns)))
     for node in nodes:
         if node.get("ip_type") == "unknown":
-            category = asn_category(node["asn"]) if node.get("asn") else ""
+            category = asn_categories.get(str(node.get("asn") or ""), "")
             company_isp = str(node.get("company_type") or "").lower() == "isp"
             flagged = any(node.get(k) for k in ("is_datacenter", "is_mobile", "is_proxy", "is_tor"))
             if category == "hosting":

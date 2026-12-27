@@ -87,6 +87,7 @@ class ExitWeaveManager:
         self.subscription_server: Any = None
         self._stop = threading.Event()
         self._classifier: threading.Thread | None = None
+        self._classify_pending = False
         self._protocol_retry_at = 0.0
         # Per-slot protocol/SOCKS identity persists across switches,
         # disconnects and restarts so client configs keep working.
@@ -564,8 +565,7 @@ class ExitWeaveManager:
                     self.error = "节点源暂不可用，保留现有列表"
                     pool = []
             if pool:
-                self._classifier = threading.Thread(target=self._classify, args=(pool,), daemon=True)
-                self._classifier.start()
+                self._start_classify()
         except Exception as exc:
             with self.lock:
                 self.error = f"节点刷新失败：{exc}"
@@ -573,15 +573,31 @@ class ExitWeaveManager:
             with self.lock:
                 self.refreshing = False
 
-    def _classify(self, target: list[dict[str, Any]]) -> None:
-        try:
-            nodes.enrich_ip_info(target)
-            nodes.save_node_pool(self.nodes)  # 中文地点/分类落盘，重启不回英文
+    def _start_classify(self) -> None:
+        """分类单飞：已有分类线程在跑时只记待重跑，不堆积线程重复打供应商。"""
+        with self.lock:
+            if self._classifier is not None and self._classifier.is_alive():
+                self._classify_pending = True
+                return
+            self._classifier = threading.Thread(target=self._classify, daemon=True)
+            self._classifier.start()
+
+    def _classify(self) -> None:
+        while True:
             with self.lock:
-                if target is self.nodes:
-                    self._event("出口 IP 类型识别完成")
-        except Exception as exc:
-            self._event(f"IP 类型识别遇到问题：{exc}")
+                self._classify_pending = False
+                target = self.nodes
+            try:
+                nodes.enrich_ip_info(target)
+                nodes.save_node_pool(self.nodes)  # 中文地点/分类落盘，重启不回英文
+                with self.lock:
+                    if target is self.nodes and not self._classify_pending:
+                        self._event("出口 IP 类型识别完成")
+            except Exception as exc:
+                self._event(f"IP 类型识别遇到问题：{exc}")
+            with self.lock:
+                if not self._classify_pending:
+                    return
 
     def _find_node(self, node_id: str) -> dict[str, Any]:
         with self.lock:
@@ -811,6 +827,7 @@ class ExitWeaveManager:
             pool_match = [n for n in self.nodes if short in (n.get('ip'), n.get('hostname'))]
             for cand in (pool_match or ([] if addr_port else nodes.fetch_candidates())):
                 if short in (cand.get('ip'), cand.get('hostname'), cand.get('remote_host')) or addr in (cand.get('ip'), cand.get('hostname')):
+                    cand['manual'] = True  # 用户手动添加，豁免节点池 TTL
                     with self.lock:
                         self._deleted_node_ids.discard(cand['id'])
                         nodes.save_deleted_node_ids(self._deleted_node_ids)
@@ -818,7 +835,7 @@ class ExitWeaveManager:
                         nodes.save_node_pool(self.nodes)
                         pool = self.nodes
                     self._event(f"手动添加节点 {cand.get('hostname')}（{cand.get('ip')}）")
-                    threading.Thread(target=self._classify, args=(pool,), daemon=True).start()
+                    self._start_classify()
                     return {'node_id': cand['id'], 'node_pool_size': len(pool)}
             if addr_port:
                 # Not in official list: probe TCP, build config from a template
@@ -858,7 +875,7 @@ class ExitWeaveManager:
             nodes.save_node_pool(self.nodes)
             pool = self.nodes
         self._event(f"手动添加节点 {hostname}（{host}:{port}/{proto}）")
-        threading.Thread(target=self._classify, args=(pool,), daemon=True).start()
+        self._start_classify()
         return {'node_id': node['id'], 'node_pool_size': len(pool)}
 
     def delete_node(self, node_id: str) -> dict[str, Any]:
