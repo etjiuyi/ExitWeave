@@ -234,12 +234,16 @@ test('subscription button in top bar opens credentials dialog', () => {
   assert.ok(app.includes("card.onclick = () => selectSlot(Number(card.dataset.slot));"));
 });
 
-test('theme is restored inline before stylesheet to avoid light-mode flash', () => {
+test('theme is restored before stylesheet to avoid light-mode flash', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'exitweave', 'web', 'index.html'), 'utf8');
-  const inlineAt = html.indexOf("localStorage.getItem('exitweave-theme')");
+  // CSP script-src 'self' 会拦截内联脚本，必须用同源外部脚本且在样式表之前同步加载
+  const initAt = html.indexOf('<script src="/theme-init.js');
   const cssAt = html.indexOf('rel="stylesheet"');
-  assert.ok(inlineAt >= 0 && cssAt > inlineAt, 'inline theme script must run before stylesheet');
-  assert.match(html, /root\.dataset\.theme = theme;/);
+  assert.ok(initAt >= 0 && cssAt > initAt, 'theme-init.js must load before stylesheet');
+  assert.ok(!/<script>/.test(html), 'no inline script (CSP would block it)');
+  const init = fs.readFileSync(path.join(__dirname, '..', 'exitweave', 'web', 'theme-init.js'), 'utf8');
+  assert.ok(init.includes("localStorage.getItem('exitweave-theme')"));
+  assert.match(init, /root\.dataset\.theme = theme;/);
   // app.js 是 defer，首帧后才执行，不能再靠它恢复初始主题
   assert.ok(!app.includes("localStorage.getItem('exitweave-theme')"));
 });

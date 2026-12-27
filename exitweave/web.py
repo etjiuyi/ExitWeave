@@ -294,7 +294,7 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
                 return
             if path == "/" or path == "/index.html":
                 filename = WEB_DIR / "index.html"
-            elif path in {"/app.js", "/style.css"}:
+            elif path in {"/app.js", "/style.css", "/theme-init.js"}:
                 filename = WEB_DIR / path.lstrip("/")
             elif path.startswith("/assets/") and Path(path).suffix in {".webp", ".png", ".jpg", ".svg"} and ".." not in path:
                 filename = WEB_DIR / path.lstrip("/")

@@ -4,27 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101820">
-  <script>
-    // 首帧前同步恢复深浅色：必须在样式表之前执行，否则浅色刷新会先闪一下深色默认样式。
-    (() => {
-      let theme = 'dark';
-      try {
-        const saved = localStorage.getItem('exitweave-theme');
-        if (saved === 'light' || saved === 'dark') theme = saved;
-      } catch (e) { /* localStorage 不可用时用深色默认 */ }
-      const root = document.documentElement;
-      root.dataset.theme = theme;
-      root.style.colorScheme = theme;
-      root.style.backgroundColor = theme === 'light' ? '#f6f0e2' : '#060b18';
-      const meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.content = theme === 'light' ? '#f6f0e2' : '#101820';
-    })();
-  </script>
+  <script src="/theme-init.js?v=moon-night-18"></script>
   <title>ExitWeave · 出口编织</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
-  <link rel="stylesheet" href="/style.css?v=moon-night-17">
-  <script src="/app.js?v=moon-night-17" defer></script>
+  <link rel="stylesheet" href="/style.css?v=moon-night-18">
+  <script src="/app.js?v=moon-night-18" defer></script>
 </head>
 <body>
   <header class="topbar">
