@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#101820">
-  <script src="/theme-init.js?v=moon-night-20"></script>
+  <script src="/theme-init.js?v=moon-night-21"></script>
   <title>ExitWeave · 出口编织</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
-  <link rel="stylesheet" href="/style.css?v=moon-night-20">
-  <script src="/app.js?v=moon-night-20" defer></script>
+  <link rel="stylesheet" href="/style.css?v=moon-night-21">
+  <script src="/app.js?v=moon-night-21" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -49,6 +49,8 @@
   <dialog id="credentials-dialog" class="utility-dialog credentials-dialog" aria-labelledby="credentials-heading">
     <div class="dialog-header"><div><p class="eyebrow">客户端配置</p><h2 id="credentials-heading">订阅与协议链接</h2></div><button class="button secondary dialog-close" type="button" data-close-dialog="credentials-dialog">关闭</button></div>
     <div id="protocol-links" class="protocol-links"><p class="quiet">正在读取凭据…</p></div>
+    <p class="quiet">订阅或协议链接泄漏时，轮换会立即生成全新凭据，旧订阅、协议链接和 SOCKS5 密码全部失效，需要重新导入。</p>
+    <button id="rotate-credentials-button" class="button danger" type="button">轮换订阅与协议凭据</button>
   </dialog>
   <dialog id="proxy-dialog" class="utility-dialog" aria-labelledby="proxy-heading">
     <div class="dialog-header"><div><p class="eyebrow">连接设置</p><h2 id="proxy-heading">远程代理</h2></div><button class="button secondary dialog-close" type="button" data-close-dialog="proxy-dialog">关闭</button></div>

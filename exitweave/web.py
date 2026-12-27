@@ -18,8 +18,10 @@ from urllib.parse import urlsplit
 
 from . import config
 from .manager import ExitWeaveManager
+from .ratelimit import AUTH_LIMITER, AuthRateLimiter
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
+
 
 
 def write_all(wfile, payload: bytes, sock=None) -> None:
@@ -165,6 +167,10 @@ class SubscriptionHTTPServer:
                     if not path.startswith(prefix):
                         super().do_GET()
                         return
+                    if AUTH_LIMITER.locked_for(
+                            'subscription', self.client_address[0]) > 0:
+                        self.send_error(429)
+                        return
                     rest = path[len(prefix):]
                     parts = [x for x in rest.split('/') if x]
                     client = 'v2ray'
@@ -178,8 +184,12 @@ class SubscriptionHTTPServer:
                     else:
                         payload = None
                     if payload is None:
+                        AUTH_LIMITER.record_failure(
+                            'subscription', self.client_address[0])
                         self.send_error(404)
                         return
+                    AUTH_LIMITER.record_success(
+                        'subscription', self.client_address[0])
                     body = payload.encode('utf-8')
                     self.send_response(200)
                     content_type = {'clash': 'application/yaml; charset=utf-8',
@@ -345,11 +355,22 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
             write_all(self.wfile, payload, self.connection)
 
         def _authorized(self) -> bool:
+            client = self.client_address[0]
+            locked = AUTH_LIMITER.locked_for('admin', client)
+            if locked > 0:
+                self._json(429, {"error": "认证失败次数过多，请稍后再试",
+                                 "retry_after": int(locked) + 1})
+                return False
             supplied = self.headers.get("Authorization", "")
             expected = "Bearer " + token
-            if not secrets.compare_digest(supplied, expected):
+            # compare_digest rejects non-ASCII str; encode both sides
+            # so a malformed header is a plain 401, not an exception.
+            if not secrets.compare_digest(supplied.encode('utf-8', 'replace'),
+                                          expected.encode('utf-8')):
+                AUTH_LIMITER.record_failure('admin', client)
                 self._json(401, {"error": "管理令牌无效"})
                 return False
+            AUTH_LIMITER.record_success('admin', client)
             return True
 
         def _body(self) -> dict[str, Any]:
@@ -464,6 +485,8 @@ def make_handler(manager: ExitWeaveManager, token: str) -> type[BaseHTTPRequestH
                 elif path == "/api/disconnect":
                     manager.disconnect(slot=(int(body['slot']) if body.get('slot') else None))
                     result = {"ok": True}
+                elif path == "/api/credentials/rotate":
+                    result = {"ok": True, **manager.rotate_credentials()}
                 elif path == "/api/credentials":
                     result = {"ok": True, **manager.credentials(
                         slot=(int(body['slot']) if body.get('slot') else None))}

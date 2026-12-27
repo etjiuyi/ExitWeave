@@ -77,7 +77,7 @@ class ProxyIntegrationTests(unittest.TestCase):
 
     def connect(self):
         node = {'id': 'node', 'hostname': 'test', 'ip': '192.0.2.9'}
-        self.manager.classify_one = lambda _: node
+        self.manager._classify_node = lambda _: node
         self.manager.tunnel.connect = lambda _: None
         self.manager.tunnel.status = lambda: {'status': 'up'}
         with socket.socket() as probe:

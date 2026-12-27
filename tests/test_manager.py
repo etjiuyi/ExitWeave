@@ -59,7 +59,7 @@ class ManagerTests(unittest.TestCase):
         manager.tunnel.supported = lambda: (True, '')
         manager.tunnel.connect = lambda _: events.append('tunnel-ready')
         manager.tunnel.status = lambda: {'status': 'up'}
-        manager.classify_one = lambda node_id: {
+        manager._classify_node = lambda node_id: {
             'id': node_id, 'hostname': node_id, 'ip': '192.0.2.9',
         }
         self.addCleanup(manager.close)
@@ -110,7 +110,7 @@ class ManagerTests(unittest.TestCase):
         manager = ExitWeaveManager()
         protocols = FakeProtocols()
         manager.protocols = protocols
-        manager.classify_one = lambda _: {
+        manager._classify_node = lambda _: {
             'id': 'replacement', 'hostname': 'replacement', 'ip': '192.0.2.10',
         }
         manager.tunnel.supported = lambda: (True, '')
@@ -139,7 +139,7 @@ class ManagerTests(unittest.TestCase):
     def test_proxy_server_is_bound_to_the_vpn_interface(self):
         manager = ExitWeaveManager()
         manager.proxy_settings.save(False, '', '')
-        manager.classify_one = lambda _: {'id': 'node', 'hostname': 'test', 'ip': '192.0.2.9'}
+        manager._classify_node = lambda _: {'id': 'node', 'hostname': 'test', 'ip': '192.0.2.9'}
         manager.tunnel.supported = lambda: (True, '')
         manager.tunnel.connect = lambda _: None
         manager.tunnel.status = lambda: {'status': 'up'}

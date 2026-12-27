@@ -1270,6 +1270,22 @@ async function openCredentials(event) {
     note(error.message, true);
   }
 }
+$('rotate-credentials-button').onclick = async (event) => {
+  if (!confirm('轮换后旧订阅、协议链接和 SOCKS5 密码立即失效，需要重新导入。确定轮换吗？')) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await post('/api/credentials/rotate');
+    state.credentialData = await post('/api/credentials');
+    renderProtocolLinks(state.credentialData);
+    note('凭据已轮换，旧链接已失效');
+    if (state.data) renderExitRow(state.data);
+  } catch (error) {
+    note('轮换失败：' + error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+};
 $('reveal-button').onclick = toggleCredentials;
 $('subscription-button').onclick = openCredentials;
 

@@ -12,6 +12,7 @@ import time
 from typing import Callable
 
 from . import config
+from .ratelimit import AUTH_LIMITER
 
 
 def _bind_device(sock: socket.socket, interface: str) -> None:
@@ -285,9 +286,16 @@ class Socks5Server:
                     user = _read_exact(client, ulen)
                     plen = _read_exact(client, 1)[0]
                     password = _read_exact(client, plen)
-                    if version != 1 or user != owner.username or password != owner.password:
+                    source = self.client_address[0]
+                    if AUTH_LIMITER.locked_for('socks', source) > 0:
                         client.sendall(b"\x01\x01")
                         return
+                    if version != 1 or not secrets.compare_digest(user, owner.username) \
+                            or not secrets.compare_digest(password, owner.password):
+                        AUTH_LIMITER.record_failure('socks', source)
+                        client.sendall(b"\x01\x01")
+                        return
+                    AUTH_LIMITER.record_success('socks', source)
                     client.sendall(b"\x01\x00")
                     ver, command, reserved, atyp = _read_exact(client, 4)
                     if ver != 5 or reserved != 0:

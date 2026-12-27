@@ -850,7 +850,12 @@ class ExitWeaveManager:
                         proto = 'tcp'
                 except OSError:
                     pass
-                template = next((n.get('config','') for n in self.nodes if n.get('config')), '')
+                # Never template from a manual node: its config may carry
+                # a private key/cert that must not be copied to a new
+                # node. Public-list configs share the generic SoftEther
+                # CA/cert, which is what address import relies on.
+                template = next((n.get('config','') for n in self.nodes
+                                 if n.get('config') and not n.get('manual')), '')
                 if not template:
                     raise ValueError('暂无配置模板，请先刷新节点')
                 cfg = re.sub(r'(?m)^proto\s+\w+', f'proto {proto}', template)
@@ -896,6 +901,12 @@ class ExitWeaveManager:
         return {'node_id': node_id, 'deleted': before != len(self.nodes), 'node_pool_size': len(self.nodes)}
 
     def classify_one(self, node_id: str) -> dict[str, Any]:
+        # Public view only: the full node carries its OpenVPN config,
+        # including any manual node's private key, which must never
+        # be sent to the browser.
+        return self._public_node(self._classify_node(node_id))
+
+    def _classify_node(self, node_id: str) -> dict[str, Any]:
         node = self._find_node(node_id)
         nodes.enrich_ip_info([node])
         return node
@@ -1168,7 +1179,7 @@ class ExitWeaveManager:
     def _connect(self, node_id: str, node: dict[str, Any] | None = None,
                  slot: _Slot | None = None) -> dict[str, Any]:
         slot = slot or self.slots[0]
-        node = node if node is not None else self.classify_one(node_id)
+        node = node if node is not None else self._classify_node(node_id)
         if slot.settings.get('residential_only') and node.get("ip_type") != "residential":
             raise ValueError(f"槽位 {slot.index} 已开启仅家宽筛选，该节点类型不符合条件")
         if slot.settings.get('residential_only') and node.get("risk_level") == "high":
@@ -1535,6 +1546,64 @@ class ExitWeaveManager:
                     subscription_clients=self._subscription_clients(
                         base, remote_enabled))
             return result
+
+
+    def rotate_credentials(self) -> dict[str, Any]:
+        """Regenerate every slot's protocol/SOCKS credentials and the
+        shared subscription token, revoking all previously issued
+        links. Connected slots keep their tunnels; their SOCKS
+        listeners and the sing-box gateway restart with the new
+        credentials so old ones stop working immediately."""
+        with self._connection_lock:
+            token = secrets.token_urlsafe(24)
+            fresh: dict[int, dict[str, str]] = {}
+            for slot in self.slots:
+                credentials = {**self.protocols.new_credentials(),
+                               'socks_username': "ew" + secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")[:8],
+                               'socks_password': secrets.token_urlsafe(18)}
+                credentials['subscription_token'] = token
+                fresh[slot.index] = credentials
+            with self.lock:
+                self._slot_credentials = fresh
+                self._save_persistent_credentials()
+                connected = self._connected_slots()
+                for slot in connected:
+                    credentials = fresh[slot.index]
+                    if slot.exit:
+                        slot.exit.update(
+                            username=credentials['socks_username'],
+                            password=credentials['socks_password'],
+                            **{key: credentials[key] for key in
+                               ('vless_uuid', 'vmess_uuid', 'trojan_password',
+                                'subscription_token')})
+            proxy = self.proxy_settings.snapshot()
+            for slot in connected:
+                credentials = fresh[slot.index]
+                old, slot.socks = slot.socks, None
+                if old:
+                    old.stop()
+                socks = Socks5Server(
+                    slot.socks_port, credentials['socks_username'],
+                    credentials['socks_password'],
+                    tunnel_ready=lambda s=slot: s.tunnel.status()["status"] == "up",
+                    host=proxy['listen_host'],
+                    allowed_sources=['127.0.0.0/8', *proxy['allowed_sources']],
+                    restrict_sources=proxy['restrict_sources'],
+                    outbound_interface=slot.interface)
+                socks.start()
+                slot.socks = socks
+            protocol_error = ''
+            if connected:
+                protocol_error = self._start_protocols_safely()
+                with self.lock:
+                    for slot in connected:
+                        if slot.exit:
+                            slot.exit['protocol_error'] = protocol_error
+                    self._write_access_file()
+            self._event('订阅与协议凭据已轮换，旧链接已失效')
+            return {'rotated_slots': len(fresh),
+                    'connected_slots': len(connected),
+                    'protocol_error': protocol_error}
 
     def check_update(self) -> dict[str, Any]:
         return self.updater.check()

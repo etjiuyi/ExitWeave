@@ -25,7 +25,7 @@ class ConnectionTaskTests(unittest.TestCase):
         self.addCleanup(self.manager.close)
         self.manager.nodes = [dict(id=name, hostname=name, ip='192.0.2.1', config='test')
                               for name in ('old', 'new')]
-        self.manager.classify_one = self.manager._find_node
+        self.manager._classify_node = self.manager._find_node
         self.manager.tunnel.status = lambda: {'status': 'up', 'generation': 1}
         self.manager.tunnel.supported = lambda: (True, '')
         self.manager.tunnel.connect = Mock()

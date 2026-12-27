@@ -24,7 +24,7 @@ class MultiSlotTests(unittest.TestCase):
         self.addCleanup(socks_patch.stop)
         self.manager = ExitWeaveManager()
         self.addCleanup(self.manager.close)
-        self.manager.classify_one = lambda node_id: {
+        self.manager._classify_node = lambda node_id: {
             'id': node_id, 'hostname': node_id, 'ip': '192.0.2.' + node_id[-1],
             'country': '日本', 'country_short': 'JP', 'config': 'client'}
         for slot in self.manager.slots:
