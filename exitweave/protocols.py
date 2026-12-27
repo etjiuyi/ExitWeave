@@ -146,14 +146,26 @@ class ProtocolGateway:
             inbounds.append({'type': protocol, 'tag': protocol, 'listen': '0.0.0.0',
                              'listen_port': port, 'users': users, 'tls': dict(tls),
                              'transport': {'type': 'ws', 'path': path}})
+        # DNS must go through the same exit as the traffic: each slot gets
+        # a resolver detoured via its own direct outbound (bound to its
+        # tun), so queries neither leak to the VPS network nor return CDN
+        # answers for the VPS location. The server is an IP literal, so
+        # resolving it needs no bootstrap DNS.
+        dns_server = config.DNS_SERVERS[0] if config.DNS_SERVERS else '1.1.1.1'
+        dns_servers = [{'type': 'udp', 'tag': f"dns-slot{item['slot']}",
+                        'server': dns_server,
+                        'detour': f"direct-slot{item['slot']}"}
+                       for item in slots]
         outbounds = [{'type': 'direct', 'tag': f"direct-slot{item['slot']}",
                       'bind_interface': item['interface'],
-                      'domain_resolver': {'server': 'local', 'strategy': 'ipv4_only'}}
+                      'domain_resolver': {'server': f"dns-slot{item['slot']}",
+                                          'strategy': 'ipv4_only'}}
                      for item in slots]
         rules = [{'auth_user': [f"slot{item['slot']}"],
                   'outbound': f"direct-slot{item['slot']}"} for item in slots]
         return {'log': {'level': 'warn'},
-                'dns': {'servers': [{'type': 'local', 'tag': 'local'}]},
+                'dns': {'servers': dns_servers,
+                        'final': dns_servers[0]['tag']},
                 'inbounds': inbounds, 'outbounds': outbounds,
                 'route': {'rules': rules, 'final': outbounds[0]['tag']}}
 

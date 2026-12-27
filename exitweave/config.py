@@ -61,6 +61,14 @@ ASN_CACHE_TTL = int(os.environ.get("EXITWEAVE_ASN_CACHE_TTL", "604800"))
 # ── SOCKS5 服务端相关 ---------------------------------------
 # SOCKS5 最大并发连接数
 SOCKS_MAX_CONNECTIONS = int(os.environ.get("EXITWEAVE_SOCKS_MAX_CONNS", "256"))
+# Idle SOCKS relay timeout (seconds); long-lived SSH/browser sessions must
+# not be cut after a few quiet minutes.
+SOCKS_IDLE_TIMEOUT = int(os.environ.get("EXITWEAVE_SOCKS_IDLE_TIMEOUT", "3600"))
+# Public resolvers queried *through* the exit tunnel (never locally), so
+# answers match the exit country and queries do not leak to the VPS network.
+DNS_SERVERS = [item.strip() for item in
+               os.environ.get("EXITWEAVE_DNS_SERVERS", "1.1.1.1,8.8.8.8").split(",")
+               if item.strip()]
 
 # Proxy egress interface. OpenVPN uses tun0 by default on the supported VPS.
 PROXY_INTERFACE = os.environ.get("EXITWEAVE_PROXY_INTERFACE", "tun0").strip()

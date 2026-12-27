@@ -36,9 +36,12 @@ class ProtocolGatewayTests(unittest.TestCase):
                          ['ws', 'ws', 'ws'])
         self.assertTrue(all(item['tls']['enabled'] for item in document['inbounds']))
         self.assertEqual(document['outbounds'][0]['bind_interface'], config.PROXY_INTERFACE)
-        self.assertEqual(document['dns']['servers'][0], {'type': 'local', 'tag': 'local'})
+        # DNS goes through the exit itself, never the local resolver.
+        self.assertEqual(document['dns']['servers'][0],
+                         {'type': 'udp', 'tag': 'dns-slot1', 'server': '1.1.1.1',
+                          'detour': 'direct-slot1'})
         self.assertEqual(document['outbounds'][0]['domain_resolver'],
-                         {'server': 'local', 'strategy': 'ipv4_only'})
+                         {'server': 'dns-slot1', 'strategy': 'ipv4_only'})
         self.assertNotIn('domain_strategy', document['outbounds'][0])
 
     def test_client_links_and_base64_subscription_are_generated(self):

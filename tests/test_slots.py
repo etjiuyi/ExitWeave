@@ -74,6 +74,7 @@ class MultiSlotTests(unittest.TestCase):
 
     def test_subscription_split_by_protocol_no_slot_name(self):
         manager = self.manager
+        manager.proxy_settings.save(True, 'proxy.example.com', [])
         manager.set_enabled_slots(2)
         manager.connect('node1')
         manager.connect('node2')
@@ -107,6 +108,7 @@ class MultiSlotTests(unittest.TestCase):
 
     def test_client_subscriptions_clash_singbox_surge(self):
         manager = self.manager
+        manager.proxy_settings.save(True, 'proxy.example.com', [])
         manager.set_enabled_slots(2)
         manager.connect('node1')
         manager.connect('node2')
@@ -253,9 +255,18 @@ class MultiSlotTests(unittest.TestCase):
         self.assertIn('vless', credentials['slots'][1]['links'])
         self.assertTrue(credentials['subscription_url'].endswith(
             manager.slots[0].exit['subscription_token'] + '/vless'))
-        for kind in ('vless', 'vmess', 'trojan', 'socks5'):
+        for kind in ('vless', 'vmess', 'trojan'):
             self.assertTrue(credentials['subscription_urls'][kind].endswith(
                 '/' + kind))
+        # Remote SOCKS off: no SOCKS subscription (it carries passwords).
+        self.assertNotIn('socks5', credentials['subscription_urls'])
+        token = manager.slots[0].exit['subscription_token']
+        self.assertIsNone(manager.subscription(token, 'socks5'))
+        self.assertIsNone(manager.subscription(token, 'socks5', 'clash'))
+        manager.proxy_settings.save(True, 'proxy.example.com', [])
+        credentials = manager.credentials()
+        self.assertTrue(credentials['subscription_urls']['socks5'].endswith('/socks5'))
+        self.assertIsNotNone(manager.subscription(token, 'socks5'))
 
     def test_watchdog_restores_dead_slot_with_standby(self):
         manager = self.manager

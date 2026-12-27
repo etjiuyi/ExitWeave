@@ -391,9 +391,13 @@ class ExitWeaveManager:
             base = (f"https://{domain}:{config.SUBSCRIPTION_PORT}/sub/"
                     f"{first.get('subscription_token', '')}")
             payload['subscription_url'] = base + '/vless'
+            remote_enabled = bool(
+                self.proxy_settings.snapshot()['remote_enabled'])
             payload['subscription_urls'] = {
-                kind: base + '/' + kind for kind in PROTOCOLS}
-            payload['subscription_clients'] = self._subscription_clients(base)
+                kind: base + '/' + kind for kind in PROTOCOLS
+                if remote_enabled or kind != 'socks5'}
+            payload['subscription_clients'] = self._subscription_clients(
+                base, remote_enabled)
         self._access_file.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._access_file.with_suffix('.tmp')
         temporary.write_text(json.dumps(payload, ensure_ascii=False) + '\n', encoding='utf-8')
@@ -1342,11 +1346,18 @@ class ExitWeaveManager:
         return ' '.join(x for x in (str(country), str(ip)) if x)
 
     @staticmethod
-    def _subscription_clients(base: str) -> dict[str, dict[str, str]]:
-        """base is .../sub/<token>; v2ray keeps the legacy bare-protocol paths."""
+    def _subscription_clients(base: str,
+                              remote_enabled: bool = True) -> dict[str, dict[str, str]]:
+        """base is .../sub/<token>; v2ray keeps the legacy bare-protocol paths.
+
+        SOCKS5 links carry per-slot passwords, so they are only offered
+        while remote SOCKS access is actually enabled.
+        """
+        kinds = [kind for kind in PROTOCOLS
+                 if remote_enabled or kind != 'socks5']
         return {client: {kind: (f'{base}/{kind}' if client == 'v2ray'
                                  else f'{base}/{client}/{kind}')
-                         for kind in PROTOCOLS}
+                         for kind in kinds}
                 for client in CLIENTS}
 
     def subscription(self, token: str, protocol: str = 'vless',
@@ -1361,6 +1372,11 @@ class ExitWeaveManager:
             expected = str((self._slot_credentials.get(1) or {}).get('subscription_token', ''))
             if not expected or not secrets.compare_digest(expected, token):
                 return None
+            remote_enabled = bool(self.proxy_settings.snapshot()['remote_enabled'])
+            if protocol == 'socks5' and not remote_enabled:
+                # Do not hand out SOCKS passwords for a listener that is
+                # loopback-only; the subscription link may leak.
+                return None
             status = self.protocols.status()
             if not status['available']:
                 return None
@@ -1371,7 +1387,7 @@ class ExitWeaveManager:
                 entries.append({
                     'label': self._node_label(data),
                     'credentials': self._slot_credentials.get(slot.index) or {},
-                    'socks': {'remote_enabled': True,
+                    'socks': {'remote_enabled': remote_enabled,
                               'username': str(data.get('username', '')),
                               'password': str(data.get('password', '')),
                               'port': str(slot.socks_port)},
@@ -1508,11 +1524,16 @@ class ExitWeaveManager:
             }
             if protocol['available']:
                 base = subscription_url.rsplit('/', 1)[0]
-                result.update(links=first.get('links', {}),
-                              subscription_url=subscription_url,
-                              subscription_urls={kind: base + '/' + kind
-                                                 for kind in PROTOCOLS},
-                              subscription_clients=self._subscription_clients(base))
+                remote_enabled = bool(
+                    self.proxy_settings.snapshot()['remote_enabled'])
+                result.update(
+                    links=first.get('links', {}),
+                    subscription_url=subscription_url,
+                    subscription_urls={kind: base + '/' + kind
+                                       for kind in PROTOCOLS
+                                       if remote_enabled or kind != 'socks5'},
+                    subscription_clients=self._subscription_clients(
+                        base, remote_enabled))
             return result
 
     def check_update(self) -> dict[str, Any]:
