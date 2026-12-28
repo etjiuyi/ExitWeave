@@ -1880,7 +1880,7 @@ class ExitWeaveManager:
             "id", "hostname", "ip", "country", "country_short", "ping", "speed", "score",
             "ip_type", "ip_type_reason", "ip_type_confidence", "ip_type_sources", "owner", "asn", "location",
             "risk_level", "risk_reasons", "risk_score", "is_proxy", "is_vpn", "is_tor",
-            "num_vpn_sessions", "total_users", "first_seen", "last_seen",
+            "num_vpn_sessions", "total_users", "first_seen", "last_seen", "manual",
         )}
         if public.get("location"):
             public["location"] = nodes.simplify_location(public["location"])
