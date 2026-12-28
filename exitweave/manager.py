@@ -52,6 +52,9 @@ class _Slot:
         # Intent generation: bumped by disconnect/disable/settings
         # changes so queued tasks from before cannot revive an exit.
         self.generation = 0
+        # Persisted user intent: node this slot should be connected to
+        # across service restarts; '' means manually disconnected.
+        self.desired_node_id = ''
         self.settings: dict[str, Any] = ExitWeaveManager._default_slot_settings()
 
 
@@ -304,6 +307,15 @@ class ExitWeaveManager:
             self._favorite_node_ids = legacy.get('favorite_node_ids', [])
         if not self._favorite_node_ids:
             self._favorite_node_ids = self._load_routing().get('favorite_node_ids', [])
+        raw_desired = data.get('desired_nodes')
+        if isinstance(raw_desired, dict):
+            for raw_index, node_id in raw_desired.items():
+                try:
+                    index = int(raw_index)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= index <= config.MAX_SLOTS and isinstance(node_id, str):
+                    self.slots[index - 1].desired_node_id = node_id
         try:
             value = int(data.get('enabled_slots', 1))
         except Exception:
@@ -314,7 +326,9 @@ class ExitWeaveManager:
         try:
             config.DATA_DIR.mkdir(parents=True, exist_ok=True)
             payload = {'enabled_slots': self.enabled_slots,
-                       'slot_settings': {str(s.index): dict(s.settings) for s in self.slots}}
+                       'slot_settings': {str(s.index): dict(s.settings) for s in self.slots},
+                       'desired_nodes': {str(s.index): s.desired_node_id
+                                         for s in self.slots if s.desired_node_id}}
             tmp = self._slots_file().with_suffix(f'.{threading.get_ident()}.tmp')
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
             tmp.replace(self._slots_file())
@@ -334,8 +348,10 @@ class ExitWeaveManager:
         for slot in self.slots[count:]:
             self._cancel_slot_tasks(slot)
             with slot.lock:
+                slot.desired_node_id = ''
                 if slot.exit or slot.recovery_node:
                     self._disconnect_slot(slot, cancel_recovery=True)
+        self._save_slot_state()
         self._event(f'启用槽位数已设为 {count}')
         if self._connected_slots():
             self._start_protocols_safely()
@@ -475,10 +491,58 @@ class ExitWeaveManager:
         threading.Thread(target=self._refresh_loop, daemon=True).start()
         threading.Thread(target=self._tunnel_loop, daemon=True).start()
         threading.Thread(target=self._standby_loop, daemon=True).start()
+        threading.Thread(target=self._restore_desired_slots, daemon=True).start()
 
     def close(self) -> None:
         self._stop.set()
-        self.disconnect()
+        self.disconnect(_manual=False)
+
+    def _restore_desired_slots(self) -> None:
+        """Reconnect slots that were connected before a restart.
+
+        Manual disconnect clears desired_node_id, so only slots the
+        user left connected come back. Failures hand over to the
+        watchdog recovery (standby first, backoff retries).
+        """
+        # Give the initial node refresh a chance to repopulate the pool.
+        for _ in range(60):
+            if self._stop.is_set():
+                return
+            with self.lock:
+                missing = [s for s in self.slots[:self.enabled_slots]
+                           if s.desired_node_id and not s.exit
+                           and not any(n.get('id') == s.desired_node_id
+                                       for n in self.nodes)]
+            if not missing:
+                break
+            self._stop.wait(1)
+        for slot in list(self.slots[:self.enabled_slots]):
+            if self._stop.is_set():
+                return
+            node_id = slot.desired_node_id
+            if not node_id or slot.exit:
+                continue
+            with self.lock:
+                node = next((dict(n) for n in self.nodes
+                             if n.get('id') == node_id), None)
+            if node is None:
+                self._event(f'槽位 {slot.index} 上次出口节点已不在节点池，等待自动恢复')
+                # Placeholder lets watchdog recovery pick a standby.
+                node = {'id': node_id, 'hostname': node_id}
+                with slot.lock:
+                    if slot.desired_node_id == node_id and not slot.exit:
+                        self._schedule_recovery(slot, node)
+                continue
+            self._event(f'槽位 {slot.index} 服务重启后自动恢复连接 {node.get("hostname")}')
+            with slot.lock:
+                if slot.desired_node_id != node_id or slot.exit:
+                    continue
+                try:
+                    self._connect(node_id, node=node, slot=slot)
+                except Exception as exc:
+                    self._event(f'槽位 {slot.index} 自动恢复原出口失败：{exc}')
+                    if slot.desired_node_id == node_id:
+                        self._schedule_recovery(slot, node)
 
     def _refresh_loop(self) -> None:
         while not self._stop.wait(max(60, config.FETCH_INTERVAL)):
@@ -1423,11 +1487,13 @@ class ExitWeaveManager:
             if slot.exit:
                 slot.exit['protocol_error'] = protocol_error
             self._write_access_file()
+        slot.desired_node_id = str(node_id)
+        self._save_slot_state()
         self._record_test_result(node_id, True, "已连接，隧道与出口 IP 验证正常")
         self._event(f"槽位 {slot.index} 已连接 {node.get('hostname')}，SOCKS5 监听 {proxy['listen_host']}:{slot.socks_port}")
         return self._public_exit(slot.exit) or {}
 
-    def disconnect(self, slot: int | None = None) -> None:
+    def disconnect(self, slot: int | None = None, _manual: bool = True) -> None:
         """Disconnect one slot, or every slot when slot is None (legacy).
 
         Intent is cancelled before taking the slot lock, so a queued
@@ -1440,8 +1506,13 @@ class ExitWeaveManager:
             self._cancel_slot_tasks(target)
         for target in targets:
             with target.lock:
-                # Manual disconnect must not auto-reconnect.
+                # Manual disconnect must not auto-reconnect, including
+                # after a service restart.
+                if _manual:
+                    target.desired_node_id = ''
                 self._disconnect_slot(target, cancel_recovery=True)
+        if _manual:
+            self._save_slot_state()
 
     def _disconnect_slot(self, slot: _Slot,
                          cancel_recovery: bool = False,
