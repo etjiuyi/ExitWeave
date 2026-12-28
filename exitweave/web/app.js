@@ -598,15 +598,17 @@ function renderRows() {
     .filter((x) => x.exit && x.slot !== selectedSlot).map((x) => x.exit.node_id));
   const list = state.nodes.filter((node) => (
     !otherActiveIds.has(node.id)
-    && routingAllows(node)
-    && (!routing.residential_only || node.ip_type === 'residential')
-    && (type === 'all' || node.ip_type === type)
-    && (country === 'all' || node.country_short === country)
-    && (risk === 'all' || (node.risk_level || 'unknown') === risk)
-    && (fav === 'all' || (fav === 'fav') === favorites.includes(node.id))
+    && (state.manualOnly
+      ? !!node.manual
+      : routingAllows(node)
+        && (!routing.residential_only || node.ip_type === 'residential')
+        && (type === 'all' || node.ip_type === type)
+        && (country === 'all' || node.country_short === country)
+        && (risk === 'all' || (node.risk_level || 'unknown') === risk)
+        && (fav === 'all' || (fav === 'fav') === favorites.includes(node.id)))
     && [node.hostname, node.country, node.location, placeName(node), node.ip].join(' ').toLowerCase().includes(query)
-  )).sort((left, right) => (Number(activeNodeIds.has(right.id)) - Number(activeNodeIds.has(left.id))) || (Number(standbyIds.includes(right.id)) - Number(standbyIds.includes(left.id))));
-  $('list-count').textContent = '槽位 ' + selectedSlot + ' 目录 · ' + list.length + ' / ' + state.nodes.length + ' 个节点 · 预备 ' + standbyIds.length + '/' + (state.data?.standby_target || 3);
+  )).sort((left, right) => (Number(state.highlightNodeId === right.id) - Number(state.highlightNodeId === left.id)) || (Number(activeNodeIds.has(right.id)) - Number(activeNodeIds.has(left.id))) || (Number(standbyIds.includes(right.id)) - Number(standbyIds.includes(left.id))));
+  $('list-count').textContent = (state.manualOnly ? '手动节点目录 · ' + list.length + ' 个节点' : '槽位 ' + selectedSlot + ' 目录 · ' + list.length + ' / ' + state.nodes.length + ' 个节点 · 预备 ' + standbyIds.length + '/' + (state.data?.standby_target || 3));
   const pageSize = 20;
   const pageCount = Math.max(1, Math.ceil(list.length / pageSize));
   if (nodePage > pageCount) nodePage = pageCount;
@@ -625,7 +627,7 @@ function renderRows() {
     }
   }
   const rowsHtml = pageList.length ? pageList.map((node) => (
-    '<tr' + (activeNodeIds.has(node.id) ? ' class="active-node-row"' : (standbyIds.includes(node.id) ? ' class="standby-node-row"' : '')) + '><td><b>'
+    '<tr' + (state.highlightNodeId === node.id ? ' class="highlight-node-row"' : activeNodeIds.has(node.id) ? ' class="active-node-row"' : (standbyIds.includes(node.id) ? ' class="standby-node-row"' : '')) + '><td><b>'
     + esc(placeName(node) || '未知地区') + '</b><small>' + esc(node.hostname)
     + '</small></td><td><code>' + esc(node.ip)
     + '</code></td><td><span class="type ' + esc(node.ip_type || 'unknown') + '">'
@@ -1267,6 +1269,12 @@ $('residential-toggle').onchange = async (event) => {
 ['search-input', 'type-filter', 'country-filter', 'risk-filter'].forEach((id) => {
   $(id).addEventListener(id === 'search-input' ? 'input' : 'change', () => { nodePage = 1; renderRows(); });
 });
+$('manual-filter').onclick = () => {
+  state.manualOnly = !state.manualOnly;
+  $('manual-filter').classList.toggle('faved', !!state.manualOnly);
+  $('manual-filter').setAttribute('aria-pressed', String(!!state.manualOnly));
+  nodePage = 1; renderRows();
+};
 $('fav-filter').onclick = () => {
   state.favOnly = !state.favOnly;
   $('fav-filter').textContent = state.favOnly ? '★ 已收藏' : '☆ 已收藏';
@@ -1403,9 +1411,18 @@ async function addNode() {
   const payload = {name: $('add-node-name').value, country: $('add-node-country').value, config: $('add-node-config').value};
   $('add-node-dialog').close(); $('add-node-config').value = ''; note('正在添加节点…');
   try {
-    await post('/api/add-node', payload);
+    const result = await post('/api/add-node', payload);
     note('节点已添加');
-    refresh();
+    // Jump straight to the manual directory with the new node
+    // highlighted, so it never sinks under filters/pagination.
+    state.manualOnly = true;
+    state.highlightNodeId = result?.node_id || null;
+    $('manual-filter').classList.add('faved');
+    $('manual-filter').setAttribute('aria-pressed', 'true');
+    $('search-input').value = '';
+    nodePage = 1;
+    await refresh();
+    renderRows();
   } catch (error) {
     note('添加失败：' + error.message, true);
   }

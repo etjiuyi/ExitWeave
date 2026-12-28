@@ -216,6 +216,7 @@ td small{display:block;color:var(--faint);margin-top:2px}
 tbody tr{transition:background .12s}
 tbody tr:hover{background:rgba(201,169,89,.07)}
 .active-node-row{background:rgba(24,66,44,.34)}
+.highlight-node-row{background:rgba(201,162,39,.28);box-shadow:inset 4px 0 0 #c9a227}
 .standby-node-row{background:rgba(28,52,92,.34)}
 td .button{margin-right:6px}
 .type,.risk,.standby-badge,.active-node-badge{display:inline-block;margin:2px 4px 2px 0;padding:3px 10px;border-radius:999px;font-size:11.5px;border:1px solid var(--line2);background:rgba(10,16,34,.5);color:var(--cream2)}
